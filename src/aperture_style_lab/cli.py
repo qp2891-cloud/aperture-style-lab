@@ -23,14 +23,17 @@ def _cmd_info(_args: argparse.Namespace) -> int:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
+    raw_dir = args.raw.strip().strip('"').strip("'").strip()
+    edited_dir = args.edited.strip().strip('"').strip("'").strip()
     dataset = match_folders(
-        raw_dir=Path(args.raw),
-        edited_dir=Path(args.edited),
+        raw_dir=Path(raw_dir),
+        edited_dir=Path(edited_dir),
         dataset_name=args.name,
         profile=args.profile,
         auto_threshold=args.auto_threshold,
         review_threshold=args.review_threshold,
         recursive=not args.no_recursive,
+        full_visual_scan=bool(args.full_visual_scan),
     )
     store = DatasetStore()
     out_path = store.save(dataset)
@@ -354,6 +357,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--auto-threshold", type=float, default=0.76)
     p_scan.add_argument("--review-threshold", type=float, default=0.54)
     p_scan.add_argument("--no-recursive", action="store_true")
+    p_scan.add_argument(
+        "--full-visual-scan",
+        action="store_true",
+        help="Disable fast filename-first scan and visually scan every raw image",
+    )
     p_scan.set_defaults(func=_cmd_scan)
 
     p_gv = sub.add_parser("golden-verify", help="Verify 68D features, 3-sample renderer, and 36D HD parity")

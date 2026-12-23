@@ -383,3 +383,120 @@ def test_web_api_end_to_end_and_thumb_security(tmp_path: Path) -> None:
     assert any(p["policy_name"] == "api_hd_pol" for p in r_hde.json()["policies"])
     assert any(m["hd_model_name"] == "api_span_smoke" for m in r_hde.json()["pixel_models"])
 
+
+def test_async_scan_progress_cancel_and_browse_folder(tmp_path: Path, monkeypatch) -> None:
+    import importlib
+    import threading
+    import time
+
+    web_app_mod = importlib.import_module("aperture_style_lab.web.app")
+
+    ws = tmp_path / "workspace"
+    raw_dir = tmp_path / "raw"
+    edited_dir = tmp_path / "edited"
+    raw_dir.mkdir()
+    edited_dir.mkdir()
+
+    _make_img(raw_dir / "DSC05841.jpg", (200, 160, 120), "bars")
+    for i in range(4):
+        _make_img(raw_dir / f"UNREL_{i:04d}.jpg", (90, 120, 180), "circle")
+    _make_img(edited_dir / "DSC05841_edit.jpg", (230, 170, 95), "bars")
+
+    app = create_app(workspace_dir=ws, exports_dir=tmp_path / "exports")
+    client = TestClient(app)
+
+    # Home page default UI checks
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert '<option value="full40" selected>' in r_home.text
+    assert "전체 원본 시각 탐색(느림)" in r_home.text
+    assert "📁 선택" in r_home.text
+    assert 'id="scanCancelBtn"' in r_home.text
+
+    # Async scan start with surrounding quotes and default full40 + filename-first fast mode
+    r_start = client.post(
+        "/api/scan/start",
+        json={
+            "dataset_name": "async_fast_demo",
+            "raw_dir": f'"{raw_dir}"',
+            "edited_dir": f'  "{edited_dir}"  ',
+        },
+    )
+    assert r_start.status_code == 200
+    job = r_start.json()["job"]
+    assert job["profile"] == "full40"
+    assert job["full_visual_scan"] is False
+    job_id = job["job_id"]
+
+    final_job = None
+    for _ in range(80):
+        r_st = client.get("/api/scan/status", params={"job_id": job_id})
+        assert r_st.status_code == 200
+        cur = r_st.json()["job"]
+        assert cur is not None
+        assert cur["elapsed_sec"] >= 0.0
+        if cur["status"] in ("completed", "failed", "cancelled"):
+            final_job = cur
+            break
+        time.sleep(0.05)
+    assert final_job is not None
+    assert final_job["status"] == "completed", final_job
+    assert final_job["scan_stats"]["raw_skipped"] == 4
+    assert final_job["scan_stats"]["raw_loaded"] == 1
+    assert final_job["percent"] == 100.0
+
+    r_ds = client.get("/api/datasets/async_fast_demo")
+    assert r_ds.status_code == 200
+    assert r_ds.json()["profile"] == "full40"
+    assert r_ds.json()["items"][0]["matched_raw_filename"] == "DSC05841.jpg"
+
+    # Cancellation test
+    started_gate = threading.Event()
+    real_match = web_app_mod.match_folders
+
+    def _slow_match(*args, cancel_event=None, **kwargs):
+        started_gate.set()
+        for _ in range(50):
+            if cancel_event is not None and cancel_event.is_set():
+                raise web_app_mod.ScanCancelledError("cancelled in test")
+            time.sleep(0.05)
+        return real_match(*args, cancel_event=cancel_event, **kwargs)
+
+    monkeypatch.setattr(web_app_mod, "match_folders", _slow_match)
+    r_cstart = client.post(
+        "/api/scan/start",
+        json={
+            "dataset_name": "async_cancel_demo",
+            "raw_dir": str(raw_dir),
+            "edited_dir": str(edited_dir),
+        },
+    )
+    assert r_cstart.status_code == 200
+    cjob_id = r_cstart.json()["job"]["job_id"]
+    assert started_gate.wait(timeout=3.0)
+
+    r_cancel = client.post("/api/scan/cancel", json={"job_id": cjob_id})
+    assert r_cancel.status_code == 200
+    assert r_cancel.json()["job"]["status"] in ("cancelling", "cancelled")
+
+    cancelled_final = None
+    for _ in range(60):
+        cur = client.get("/api/scan/status", params={"job_id": cjob_id}).json()["job"]
+        if cur["status"] in ("cancelled", "completed", "failed"):
+            cancelled_final = cur
+            break
+        time.sleep(0.05)
+    assert cancelled_final is not None
+    assert cancelled_final["status"] == "cancelled", cancelled_final
+
+    # Browse folder endpoint (selected + cancelled)
+    monkeypatch.setattr(web_app_mod, "_open_folder_dialog", lambda title, initial_dir=None: str(raw_dir))
+    r_br = client.post("/api/browse-folder", json={"title": "원본 선택", "initial_dir": f'"{raw_dir}"'})
+    assert r_br.status_code == 200
+    assert r_br.json() == {"path": str(raw_dir), "cancelled": False}
+
+    monkeypatch.setattr(web_app_mod, "_open_folder_dialog", lambda title, initial_dir=None: None)
+    r_br_cancel = client.post("/api/browse-folder", json={"title": "취소 테스트"})
+    assert r_br_cancel.status_code == 200
+    assert r_br_cancel.json() == {"path": None, "cancelled": True}
+

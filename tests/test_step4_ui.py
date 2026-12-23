@@ -202,3 +202,152 @@ def test_step4_track2a_and_2b_buttons_playwright_e2e(tmp_path: Path) -> None:
     real_console_errors = [e for e in console_errors if "favicon" not in e.lower() and "404" not in e]
     assert real_console_errors == [], f"Console errors: {real_console_errors}"
     assert page_errors == [], f"Page errors: {page_errors}"
+
+
+def test_large_9420_raw_dataset_dropdown_cap_no_freeze(tmp_path: Path) -> None:
+    """Loading a 9,420-raw-photo dataset must cap dropdown DOM options at 200 and never freeze the browser."""
+    pw_mod = pytest.importorskip("playwright.sync_api")
+
+    ws = tmp_path / "workspace"
+    exports = tmp_path / "exports"
+    raw_dir = tmp_path / "raw"
+    edited_dir = tmp_path / "edited"
+    raw_dir.mkdir()
+    edited_dir.mkdir()
+
+    sample_raw = raw_dir / "IMG_0000.jpg"
+    sample_ed = edited_dir / "IMG_0000_edit.jpg"
+    _make_sample_image(sample_raw, (40, 44, 52), (195, 155, 130))
+    _make_sample_image(sample_ed, (48, 50, 56), (210, 165, 135))
+
+    # Build a realistic 9,420-raw x 40-edited dataset (including >250 non-skipped loaded raws to stress the hard cap)
+    raw_files = [
+        {
+            "id": f"raw_{i:05d}",
+            "path": str(sample_raw),
+            "filename": f"DSC{i:05d}.ARW",
+            "loader_used": "rawpy" if i < 400 else "skipped_fast_scan",
+        }
+        for i in range(9420)
+    ]
+    items = [
+        {
+            "id": f"item_{j:03d}",
+            "edited": {"path": str(sample_ed), "filename": f"DSC{j:05d}_edit.jpg"},
+            "auto_status": "auto_matched",
+            "review_status": "pending",
+            "matched_raw_id": f"raw_{9000 + j:05d}",
+            "matched_raw_filename": f"DSC{9000 + j:05d}.ARW",
+            "matched_raw_path": str(sample_raw),
+            "scores": {
+                "confidence": 0.91,
+                "visual_sim": 0.92,
+                "phash_sim": 0.90,
+                "edge_sim": 0.88,
+                "exif_sim": 1.0,
+                "stem_sim": 1.0,
+            },
+            "top_candidates": [
+                {"raw_id": f"raw_{9000 + j:05d}", "filename": f"DSC{9000 + j:05d}.ARW", "scores": {"confidence": 0.91}},
+                {"raw_id": f"raw_{j:05d}", "filename": f"DSC{j:05d}.ARW", "scores": {"confidence": 0.52}},
+            ],
+        }
+        for j in range(40)
+    ]
+    ds_payload = {
+        "name": "huge_9420_ds",
+        "profile": "full40",
+        "raw_dir": str(raw_dir),
+        "edited_dir": str(edited_dir),
+        "raw_files": raw_files,
+        "items": items,
+        "warnings": [],
+        "scan_stats": {"mode": "filename_first", "raw_discovered": 9420, "raw_loaded": 400, "raw_skipped": 9020},
+        "summary": {
+            "raw_count": 9420,
+            "edited_count": 40,
+            "auto_matched": 40,
+            "needs_review": 0,
+            "confirmed": 0,
+            "reference_only": 0,
+            "rejected": 0,
+        },
+    }
+    store = DatasetStore(base_dir=ws / "datasets")
+    store.save(ds_payload)
+
+    app = create_app(workspace_dir=ws, exports_dir=exports, pin="")
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    for _ in range(60):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.08)
+
+    chrome_exe = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    launch_kwargs: dict[str, object] = {"headless": True}
+    if chrome_exe.is_file():
+        launch_kwargs["executable_path"] = str(chrome_exe)
+
+    page_errors: list[str] = []
+    try:
+        with pw_mod.sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kwargs)
+            page = browser.new_page(viewport={"width": 1360, "height": 900})
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            page.wait_for_function(
+                "Array.from(document.getElementById('savedSelect').options).some(o => o.value === 'huge_9420_ds')",
+                timeout=10000,
+            )
+
+            t0 = time.perf_counter()
+            page.select_option("#savedSelect", "huge_9420_ds")
+            page.wait_for_function(
+                "document.querySelectorAll('#gridContainer .pair-card').length === 40",
+                timeout=10000,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert elapsed_ms < 4000.0, f"Loading 9,420-raw dataset took too long: {elapsed_ms:.1f}ms"
+
+            stats = page.evaluate(
+                """() => {
+                    const selects = Array.from(document.querySelectorAll('#gridContainer select[data-action="reassign"]'));
+                    let maxTotalOpts = 0;
+                    let maxOtherOpts = 0;
+                    let omittedShown = 0;
+                    let matchedSelected = 0;
+                    for (const sel of selects) {
+                        maxTotalOpts = Math.max(maxTotalOpts, sel.options.length);
+                        const grp = sel.querySelector('optgroup[label="후보/일부 원본"]');
+                        if (grp) {
+                            const enabled = Array.from(grp.children).filter(o => !o.disabled).length;
+                            maxOtherOpts = Math.max(maxOtherOpts, enabled);
+                            if (Array.from(grp.children).some(o => o.disabled && o.textContent.includes('생략'))) {
+                                omittedShown += 1;
+                            }
+                        }
+                        if (sel.value && sel.value.startsWith('raw_090')) matchedSelected += 1;
+                    }
+                    return { count: selects.length, maxTotalOpts, maxOtherOpts, omittedShown, matchedSelected };
+                }"""
+            )
+            assert stats["count"] == 40
+            assert stats["maxOtherOpts"] <= 200, f"Dropdown exceeded 200 cap: {stats}"
+            assert stats["maxTotalOpts"] <= 206, f"Total option DOM nodes too high: {stats}"
+            assert stats["omittedShown"] == 40
+            assert stats["matchedSelected"] == 40
+
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+    assert page_errors == [], f"Page errors: {page_errors}"

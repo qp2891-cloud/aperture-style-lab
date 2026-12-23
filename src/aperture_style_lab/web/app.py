@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import subprocess
+import sys
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -19,23 +23,94 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from ..config import DEFAULT_PROFILE, EXPORTS_DIR, PROJECT_ROOT, WORKSPACE_DIR, get_system_info
-from ..dataset.matcher import match_folders
+from ..dataset.matcher import ScanCancelledError, match_folders
 from ..dataset.store import DatasetStore, sanitize_dataset_name
 from ..features.extractor import extract_features_from_pil
 from ..io.image_loader import load_image_safe
-from .auth import PinAuthManager, client_ip_key, resolve_pin_config
+from .auth import PinAuthManager, client_ip_key, is_direct_loopback, resolve_pin_config
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _clean_path_str(val: str) -> str:
+    cleaned = (val or "").strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.strip('"').strip("'").strip()
+
+
+def _open_folder_dialog(title: str = "폴더 선택", initial_dir: Optional[str] = None) -> Optional[str]:
+    """Open a native folder picker in a dedicated subprocess so Tk runs on a main thread."""
+    init_dir = ""
+    if initial_dir:
+        cand = Path(_clean_path_str(initial_dir)).expanduser()
+        if cand.exists() and cand.is_dir():
+            init_dir = str(cand)
+
+    tk_script = (
+        "import json, sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "title = sys.argv[1] if len(sys.argv) > 1 else '폴더 선택'\n"
+        "init_dir = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "try:\n"
+        "    root.attributes('-topmost', True)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "try:\n"
+        "    root.update()\n"
+        "except Exception:\n"
+        "    pass\n"
+        "selected = filedialog.askdirectory(parent=root, title=title, initialdir=init_dir or None, mustexist=True)\n"
+        "root.destroy()\n"
+        "print(json.dumps({'path': selected or ''}, ensure_ascii=True))\n"
+    )
+    env = os.environ.copy()
+    if env.get("PYTHONUTF8") == "1":
+        env["PYTHONUTF8"] = "0"
+
+    proc = subprocess.run(
+        [sys.executable, "-c", tk_script, title, init_dir],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"폴더 선택 창을 열 수 없습니다: {err or f'exit {proc.returncode}'}")
+
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    payload = json.loads(lines[-1])
+    selected = (payload.get("path") or "").strip()
+    if not selected:
+        return None
+    if os.name == "nt":
+        selected = os.path.normpath(selected)
+    return selected
 
 
 class ScanRequest(BaseModel):
     dataset_name: str = Field(..., min_length=1, max_length=80)
     raw_dir: str = Field(..., min_length=1)
     edited_dir: str = Field(..., min_length=1)
-    profile: Literal["core13", "full40"] = DEFAULT_PROFILE
+    profile: Literal["core13", "full40"] = "full40"
     auto_threshold: float = Field(0.76, ge=0.1, le=1.0)
     review_threshold: float = Field(0.54, ge=0.05, le=0.99)
     recursive: bool = True
+    full_visual_scan: bool = False
+
+
+class CancelScanRequest(BaseModel):
+    job_id: Optional[str] = None
+
+
+class BrowseFolderRequest(BaseModel):
+    title: str = Field("폴더 선택", max_length=120)
+    initial_dir: Optional[str] = None
 
 
 class PatchItemRequest(BaseModel):
@@ -256,6 +331,181 @@ class _MobileRenderCache:
                 self._entries.move_to_end(token)
                 return dict(entry)
             return None
+
+
+class ScanJobManager:
+    """Thread-safe tracker for background Step 1 folder matching scan jobs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._started_mono: dict[str, float] = {}
+        self._latest_job_id: Optional[str] = None
+
+    def _snapshot(self, job_id: str) -> Optional[dict[str, Any]]:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return None
+        snap = dict(job)
+        if snap.get("status") in ("running", "cancelling"):
+            started = self._started_mono.get(job_id)
+            if started is not None:
+                snap["elapsed_sec"] = round(max(0.0, time.monotonic() - started), 1)
+        return snap
+
+    def get(self, job_id: Optional[str] = None) -> Optional[dict[str, Any]]:
+        with self._lock:
+            target_id = job_id or self._latest_job_id
+            if not target_id:
+                return None
+            return self._snapshot(target_id)
+
+    def cancel(self, job_id: Optional[str] = None) -> Optional[dict[str, Any]]:
+        with self._lock:
+            target_id = job_id or self._latest_job_id
+            if not target_id or target_id not in self._jobs:
+                return None
+            ev = self._cancel_events.get(target_id)
+            st = self._jobs[target_id]
+            if st.get("status") == "running":
+                if ev is not None:
+                    ev.set()
+                st["status"] = "cancelling"
+                st["stage_label"] = "취소 요청됨…"
+            return self._snapshot(target_id)
+
+    def start(
+        self,
+        store: DatasetStore,
+        safe_name: str,
+        raw_path: Path,
+        edited_path: Path,
+        req: ScanRequest,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._latest_job_id:
+                latest = self._jobs.get(self._latest_job_id)
+                if latest and latest.get("status") in ("running", "cancelling"):
+                    raise RuntimeError("이미 스캔 작업이 진행 중입니다.")
+
+            job_id = uuid.uuid4().hex[:12]
+            cancel_event = threading.Event()
+            state: dict[str, Any] = {
+                "job_id": job_id,
+                "dataset_name": safe_name,
+                "profile": req.profile,
+                "full_visual_scan": bool(req.full_visual_scan),
+                "status": "running",
+                "stage": "listing",
+                "stage_label": "파일 목록 수집 중",
+                "current": 0,
+                "total": 0,
+                "percent": 0.0,
+                "current_file": "",
+                "raw_total": 0,
+                "edited_total": 0,
+                "raw_candidates": 0,
+                "raw_skipped": 0,
+                "elapsed_sec": 0.0,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": None,
+                "error": None,
+                "summary": None,
+                "scan_stats": None,
+            }
+            self._jobs[job_id] = state
+            self._cancel_events[job_id] = cancel_event
+            self._started_mono[job_id] = time.monotonic()
+            self._latest_job_id = job_id
+
+        def _on_progress(info: dict[str, Any]) -> None:
+            with self._lock:
+                st = self._jobs.get(job_id)
+                if st is None:
+                    return
+                cur = int(info.get("current", 0))
+                tot = int(info.get("total", 0))
+                st["stage"] = str(info.get("stage", st["stage"]))
+                if st.get("status") == "cancelling":
+                    st["stage_label"] = "취소 요청됨…"
+                else:
+                    st["stage_label"] = str(info.get("stage_label", st["stage_label"]))
+                st["current"] = cur
+                st["total"] = tot
+                st["percent"] = round((cur / tot) * 100.0, 1) if tot > 0 else 0.0
+                st["current_file"] = str(info.get("current_file", ""))
+                for k in ("raw_total", "edited_total", "raw_candidates", "raw_skipped"):
+                    if k in info:
+                        st[k] = int(info[k])
+                started = self._started_mono.get(job_id)
+                if started is not None:
+                    st["elapsed_sec"] = round(max(0.0, time.monotonic() - started), 1)
+
+        def _worker() -> None:
+            try:
+                dataset = match_folders(
+                    raw_dir=raw_path,
+                    edited_dir=edited_path,
+                    dataset_name=safe_name,
+                    profile=req.profile,
+                    auto_threshold=req.auto_threshold,
+                    review_threshold=req.review_threshold,
+                    recursive=req.recursive,
+                    full_visual_scan=req.full_visual_scan,
+                    progress_cb=_on_progress,
+                    cancel_event=cancel_event,
+                )
+                if cancel_event.is_set():
+                    raise ScanCancelledError("Scan cancelled by user.")
+                with self._lock:
+                    st = self._jobs.get(job_id)
+                    if st is not None:
+                        st["stage"] = "saving"
+                        st["stage_label"] = "데이터셋 저장 중"
+                        st["percent"] = 99.0
+                store.save(dataset)
+                with self._lock:
+                    st = self._jobs.get(job_id)
+                    if st is not None:
+                        st["status"] = "completed"
+                        st["stage"] = "completed"
+                        st["stage_label"] = "스캔 완료"
+                        st["percent"] = 100.0
+                        st["current_file"] = ""
+                        st["summary"] = dataset.get("summary")
+                        st["scan_stats"] = dataset.get("scan_stats")
+                        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+                        started = self._started_mono.get(job_id)
+                        if started is not None:
+                            st["elapsed_sec"] = round(max(0.0, time.monotonic() - started), 1)
+            except ScanCancelledError:
+                with self._lock:
+                    st = self._jobs.get(job_id)
+                    if st is not None:
+                        st["status"] = "cancelled"
+                        st["stage"] = "cancelled"
+                        st["stage_label"] = "스캔이 취소되었습니다"
+                        st["current_file"] = ""
+                        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+                        started = self._started_mono.get(job_id)
+                        if started is not None:
+                            st["elapsed_sec"] = round(max(0.0, time.monotonic() - started), 1)
+            except Exception as exc:
+                with self._lock:
+                    st = self._jobs.get(job_id)
+                    if st is not None:
+                        st["status"] = "failed"
+                        st["stage"] = "failed"
+                        st["stage_label"] = "스캔 실패"
+                        st["error"] = str(exc)
+                        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+                        started = self._started_mono.get(job_id)
+                        if started is not None:
+                            st["elapsed_sec"] = round(max(0.0, time.monotonic() - started), 1)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return dict(state)
 
 
 class FitJobManager:
@@ -614,6 +864,8 @@ def create_app(
     exp_dir.mkdir(parents=True, exist_ok=True)
 
     store = DatasetStore(base_dir=datasets_dir)
+    scan_jobs = ScanJobManager()
+    browse_lock = threading.Lock()
     fit_jobs = FitJobManager()
     train_jobs = TrainJobManager()
     hd_policy_jobs = HdPolicyJobManager()
@@ -708,8 +960,7 @@ def create_app(
     def list_datasets() -> dict[str, Any]:
         return {"datasets": store.list_datasets()}
 
-    @app.post("/api/scan")
-    def scan_dataset(req: ScanRequest) -> dict[str, Any]:
+    def _validate_scan_request(req: ScanRequest) -> tuple[str, Path, Path]:
         if req.review_threshold > req.auto_threshold:
             raise HTTPException(
                 status_code=400,
@@ -720,13 +971,24 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        raw_path = Path(req.raw_dir).expanduser()
-        edited_path = Path(req.edited_dir).expanduser()
+        raw_str = _clean_path_str(req.raw_dir)
+        edited_str = _clean_path_str(req.edited_dir)
+        if not raw_str:
+            raise HTTPException(status_code=400, detail="원본 폴더 경로를 입력해 주세요.")
+        if not edited_str:
+            raise HTTPException(status_code=400, detail="보정후 폴더 경로를 입력해 주세요.")
+
+        raw_path = Path(raw_str).expanduser()
+        edited_path = Path(edited_str).expanduser()
         if not raw_path.exists() or not raw_path.is_dir():
             raise HTTPException(status_code=400, detail=f"원본 폴더를 찾을 수 없습니다: {raw_path}")
         if not edited_path.exists() or not edited_path.is_dir():
             raise HTTPException(status_code=400, detail=f"보정후 폴더를 찾을 수 없습니다: {edited_path}")
+        return safe_name, raw_path, edited_path
 
+    @app.post("/api/scan")
+    def scan_dataset(req: ScanRequest) -> dict[str, Any]:
+        safe_name, raw_path, edited_path = _validate_scan_request(req)
         dataset = match_folders(
             raw_dir=raw_path,
             edited_dir=edited_path,
@@ -735,9 +997,54 @@ def create_app(
             auto_threshold=req.auto_threshold,
             review_threshold=req.review_threshold,
             recursive=req.recursive,
+            full_visual_scan=req.full_visual_scan,
         )
         store.save(dataset)
         return dataset
+
+    @app.post("/api/scan/start")
+    def scan_start(req: ScanRequest) -> dict[str, Any]:
+        safe_name, raw_path, edited_path = _validate_scan_request(req)
+        try:
+            job = scan_jobs.start(store, safe_name, raw_path, edited_path, req)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"job": job}
+
+    @app.get("/api/scan/status")
+    def scan_status(job_id: Optional[str] = Query(None)) -> dict[str, Any]:
+        return {"job": scan_jobs.get(job_id)}
+
+    @app.post("/api/scan/cancel")
+    def scan_cancel(req: CancelScanRequest | None = None) -> dict[str, Any]:
+        job_id = req.job_id if req is not None else None
+        job = scan_jobs.cancel(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="진행 중인 스캔 작업을 찾을 수 없습니다.")
+        return {"job": job}
+
+    @app.post("/api/browse-folder")
+    def browse_folder(request: Request, req: BrowseFolderRequest | None = None) -> dict[str, Any]:
+        if not is_direct_loopback(request):
+            raise HTTPException(
+                status_code=403,
+                detail="폴더 선택 대화상자는 로컬 PC(127.0.0.1)에서만 실행할 수 있습니다.",
+            )
+        if not browse_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="이미 폴더 선택 창이 열려 있습니다.")
+        try:
+            cfg = req if req is not None else BrowseFolderRequest()
+            selected = _open_folder_dialog(
+                title=cfg.title,
+                initial_dir=_clean_path_str(cfg.initial_dir) if cfg.initial_dir else None,
+            )
+            return {"path": selected, "cancelled": selected is None}
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(status_code=504, detail="폴더 선택 시간이 초과되었습니다.") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            browse_lock.release()
 
     @app.get("/api/datasets/{name}")
     def get_dataset(name: str) -> dict[str, Any]:

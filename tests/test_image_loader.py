@@ -8,6 +8,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from aperture_style_lab.io.image_loader import (
+    ScanCancelledError,
     get_format_capabilities,
     load_image_safe,
     scan_image_files,
@@ -118,3 +119,23 @@ def test_scan_image_files_skips_hidden(tmp_path: Path) -> None:
     found = scan_image_files(tmp_path, recursive=True)
     names = [p.name for p in found]
     assert names == ["a.jpg", "b.png"]
+
+
+def test_scan_image_files_exclude_dirs_and_cancel(tmp_path: Path) -> None:
+    import threading
+    import pytest
+
+    raw = tmp_path / "raw"
+    nested = raw / "보정후"
+    raw.mkdir()
+    nested.mkdir()
+    _make_sample_image(64, 64).save(raw / "keep.jpg")
+    _make_sample_image(64, 64).save(nested / "skip.jpg")
+
+    found = scan_image_files(raw, recursive=True, exclude_dirs=[nested])
+    assert [p.name for p in found] == ["keep.jpg"]
+
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(ScanCancelledError):
+        scan_image_files(raw, recursive=True, cancel_event=ev)

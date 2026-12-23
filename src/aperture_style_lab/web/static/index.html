@@ -156,12 +156,80 @@
   @media (max-width: 1200px) {
     .scan-grid { grid-template-columns: 1fr 1fr; }
   }
-  label.fld {
+  label.fld, div.fld {
     display: flex;
     flex-direction: column;
     gap: 4px;
     font-size: 11.5px;
     color: var(--muted);
+  }
+  .path-input-row {
+    display: flex;
+    gap: 6px;
+    align-items: stretch;
+  }
+  .path-input-row input[type="text"] {
+    flex: 1;
+    min-width: 0;
+  }
+  .browse-btn {
+    padding: 6px 10px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .scan-options-row {
+    margin-top: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .chk-fld {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text);
+    cursor: pointer;
+    user-select: none;
+  }
+  .chk-fld input[type="checkbox"] {
+    accent-color: var(--accent);
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    cursor: pointer;
+  }
+  .opt-hint {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .scan-prog-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .scan-prog-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text);
+  }
+  .mono-dim {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    max-width: 340px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   input[type="text"], input[type="number"], select {
     background: var(--bg);
@@ -728,19 +796,25 @@
         <span>데이터셋 이름</span>
         <input type="text" id="dsNameIn" value="my_portrait_style" required placeholder="예: my_portrait" />
       </label>
-      <label class="fld">
-        <span>원본 폴더 (촬영사진모음)</span>
-        <input type="text" id="rawDirIn" required placeholder="예: D:\Photos\촬영사진모음" />
-      </label>
-      <label class="fld">
-        <span>보정후 폴더 (보정본 + 레퍼런스)</span>
-        <input type="text" id="editedDirIn" required placeholder="예: D:\Photos\보정후" />
-      </label>
+      <div class="fld">
+        <label for="rawDirIn">원본 폴더 (촬영사진모음)</label>
+        <div class="path-input-row">
+          <input type="text" id="rawDirIn" required placeholder="예: D:\Photos\촬영사진모음" />
+          <button type="button" class="sm browse-btn" id="browseRawBtn">📁 선택</button>
+        </div>
+      </div>
+      <div class="fld">
+        <label for="editedDirIn">보정후 폴더 (보정본 + 레퍼런스)</label>
+        <div class="path-input-row">
+          <input type="text" id="editedDirIn" required placeholder="예: D:\Photos\보정후" />
+          <button type="button" class="sm browse-btn" id="browseEditedBtn">📁 선택</button>
+        </div>
+      </div>
       <label class="fld">
         <span>슬라이더 프로필</span>
         <select id="profileIn">
-          <option value="core13" selected>core13 (기본)</option>
-          <option value="full40">full40 (HSL+Curve)</option>
+          <option value="full40" selected>full40 (기본 · HSL+Curve)</option>
+          <option value="core13">core13 (경량 13개)</option>
         </select>
       </label>
       <label class="fld">
@@ -753,6 +827,28 @@
       </label>
       <button type="submit" class="primary" id="scanBtn">자동 매칭 스캔</button>
     </form>
+    <div class="scan-options-row">
+      <label class="chk-fld">
+        <input type="checkbox" id="fullVisualScanIn" />
+        <span>전체 원본 시각 탐색(느림)</span>
+      </label>
+      <span class="opt-hint">기본값(OFF): 파일명 우선 고속 매칭 — 보정본과 무관한 원본 파일은 열지 않고 건너뜁니다.</span>
+    </div>
+    <div class="prog-wrap" id="scanProgWrap" hidden>
+      <div class="scan-prog-head">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+          <b id="scanProgStage" style="color:var(--accent);">준비 중…</b>
+          <span id="scanProgFile" class="mono-dim"></span>
+        </div>
+        <div class="scan-prog-meta">
+          <span id="scanProgCount">0 / 0</span>
+          <span id="scanProgElapsed" style="color:var(--muted);">0.0초</span>
+          <button type="button" class="btn-bad sm" id="scanCancelBtn">취소</button>
+        </div>
+      </div>
+      <div class="prog-track"><div class="prog-fill" id="scanProgFill"></div></div>
+      <div id="scanProgDetail" style="font-size:11px;color:var(--muted);"></div>
+    </div>
   </section>
 
   <!-- Summary Stats -->
@@ -1194,7 +1290,11 @@
       $('dsNameIn').value = ds.name;
       $('rawDirIn').value = ds.raw_dir;
       $('editedDirIn').value = ds.edited_dir;
-      $('profileIn').value = ds.profile || 'core13';
+      $('profileIn').value = ds.profile || 'full40';
+      if (ds.profile) {
+        $('fitProfileIn').value = ds.profile;
+        $('trainProfileIn').value = ds.profile;
+      }
       if (ds.thresholds) {
         $('autoThrIn').value = ds.thresholds.auto_threshold ?? 0.76;
         $('revThrIn').value = ds.thresholds.review_threshold ?? 0.54;
@@ -1246,7 +1346,10 @@
       `<span class="stat-chip c-green">확정됨 <b>${s.confirmed ?? 0}</b></span>`,
       `<span class="stat-chip c-purple">reference_only <b>${s.reference_only ?? 0}</b></span>`,
       `<span class="stat-chip c-red">제외됨 <b>${s.rejected ?? 0}</b></span>`,
-      `<span class="stat-chip">프로필 <b>${esc(ds.profile || 'core13')}</b></span>`,
+      `<span class="stat-chip">프로필 <b>${esc(ds.profile || 'full40')}</b></span>`,
+      ...(ds.scan_stats && ds.scan_stats.raw_skipped > 0
+        ? [`<span class="stat-chip c-green">고속 스캔 생략 <b>${ds.scan_stats.raw_skipped}</b></span>`]
+        : []),
     ].join('');
 
     const warns = ds.warnings || [];
@@ -1280,9 +1383,36 @@
     </div>`;
   }
 
-  function buildRawOptions(item) {
+  const RAW_DROPDOWN_THRESHOLD = 250;
+  const RAW_DROPDOWN_CAP = 200;
+
+  function prepareRawOptionPool(rawFiles) {
+    if (rawFiles.length <= RAW_DROPDOWN_THRESHOLD) {
+      return { capped: false, rawById: null, basePool: rawFiles };
+    }
+    const rawById = new Map();
+    const loaded = [];
+    const skipped = [];
+    const maxNeeded = RAW_DROPDOWN_CAP + 4;
+    for (let i = 0; i < rawFiles.length; i++) {
+      const r = rawFiles[i];
+      rawById.set(r.id, r);
+      if (r.loader_used && r.loader_used !== 'skipped_fast_scan') {
+        if (loaded.length < maxNeeded) loaded.push(r);
+      } else if (skipped.length < maxNeeded) {
+        skipped.push(r);
+      }
+    }
+    const basePool = loaded.length >= maxNeeded
+      ? loaded
+      : loaded.concat(skipped.slice(0, maxNeeded - loaded.length));
+    return { capped: true, rawById, basePool };
+  }
+
+  function buildRawOptions(item, pool) {
     const ds = state.dataset;
     const rawFiles = ds.raw_files || [];
+    const optPool = pool || prepareRawOptionPool(rawFiles);
     const topIds = new Set();
     const parts = [`<option value="">(원본 연결 해제 → reference_only)</option>`];
     const topCands = item.top_candidates || [];
@@ -1296,14 +1426,45 @@
       }
       parts.push('</optgroup>');
     }
-    const others = rawFiles.filter((r) => !topIds.has(r.id));
-    if (others.length > 0) {
-      parts.push('<optgroup label="전체 원본">');
-      for (const r of others) {
-        const sel = item.matched_raw_id === r.id ? ' selected' : '';
-        parts.push(`<option value="${esc(r.id)}"${sel}>${esc(r.filename)}</option>`);
+    if (optPool.capped) {
+      const shown = [];
+      const shownIds = new Set(topIds);
+      if (item.matched_raw_id && !shownIds.has(item.matched_raw_id)) {
+        const matched = optPool.rawById.get(item.matched_raw_id);
+        if (matched) {
+          shown.push(matched);
+          shownIds.add(matched.id);
+        }
       }
-      parts.push('</optgroup>');
+      for (let i = 0; i < optPool.basePool.length && shown.length < RAW_DROPDOWN_CAP; i++) {
+        const r = optPool.basePool[i];
+        if (!shownIds.has(r.id)) {
+          shown.push(r);
+          shownIds.add(r.id);
+        }
+      }
+      if (shown.length > 0) {
+        parts.push('<optgroup label="후보/일부 원본">');
+        for (const r of shown) {
+          const sel = item.matched_raw_id === r.id ? ' selected' : '';
+          parts.push(`<option value="${esc(r.id)}"${sel}>${esc(r.filename)}</option>`);
+        }
+        const hiddenCount = Math.max(0, rawFiles.length - topIds.size - shown.length);
+        if (hiddenCount > 0) {
+          parts.push(`<option value="" disabled>… 외 ${hiddenCount}개 원본 생략</option>`);
+        }
+        parts.push('</optgroup>');
+      }
+    } else {
+      const others = rawFiles.filter((r) => !topIds.has(r.id));
+      if (others.length > 0) {
+        parts.push('<optgroup label="전체 원본">');
+        for (const r of others) {
+          const sel = item.matched_raw_id === r.id ? ' selected' : '';
+          parts.push(`<option value="${esc(r.id)}"${sel}>${esc(r.filename)}</option>`);
+        }
+        parts.push('</optgroup>');
+      }
     }
     return parts.join('');
   }
@@ -1330,6 +1491,7 @@
       return;
     }
     const dsName = state.dataset.name;
+    const rawOptionPool = prepareRawOptionPool(state.dataset.raw_files || []);
     const html = items.map((it) => {
       const sc = it.scores || {};
       const confPct = Math.round((sc.confidence || 0) * 100);
@@ -1368,7 +1530,7 @@
           </div>
           <div class="reassign-row">
             <select data-action="reassign" data-id="${esc(it.id)}" aria-label="원본 재연결">
-              ${buildRawOptions(it)}
+              ${buildRawOptions(it, rawOptionPool)}
             </select>
           </div>
           <div class="act-row">
@@ -1478,39 +1640,223 @@
     if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
 
-  // Event bindings
+  // Event bindings: path cleanup, folder picker, async scan progress & cancel
+  function cleanFolderPath(val) {
+    let s = String(val ?? '').trim();
+    while (s.length >= 2 && s[0] === s[s.length - 1] && (s[0] === '"' || s[0] === "'")) {
+      s = s.slice(1, -1).trim();
+    }
+    return s.replace(/^["']+|["']+$/g, '').trim();
+  }
+
+  ['rawDirIn', 'editedDirIn'].forEach((id) => {
+    const inp = $(id);
+    ['input', 'change', 'blur'].forEach((evName) => {
+      inp.addEventListener(evName, () => {
+        const raw = inp.value;
+        if (raw.includes('"') || raw.includes("'") || (evName !== 'input' && raw !== raw.trim())) {
+          const cleaned = cleanFolderPath(raw);
+          if (cleaned !== raw) inp.value = cleaned;
+        }
+      });
+    });
+  });
+
+  async function pickFolderInto(inputId, btnId, title) {
+    const btn = $(btnId);
+    const inp = $(inputId);
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '열리는 중…';
+    try {
+      const data = await apiJson('/api/browse-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, initial_dir: cleanFolderPath(inp.value) || null }),
+      });
+      if (!data.cancelled && data.path) {
+        inp.value = cleanFolderPath(data.path);
+      }
+    } catch (err) {
+      toast('폴더 선택 실패: ' + err.message, 3500);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+
+  $('browseRawBtn').addEventListener('click', () => pickFolderInto('rawDirIn', 'browseRawBtn', '원본 폴더 선택'));
+  $('browseEditedBtn').addEventListener('click', () => pickFolderInto('editedDirIn', 'browseEditedBtn', '보정후 폴더 선택'));
+
+  let activeScanJobId = null;
+  let scanPollTimer = null;
+  let scanElapsedTimer = null;
+  let scanStartClientMs = null;
+
+  function formatElapsed(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    if (s < 60) return `${s.toFixed(1)}초`;
+    const m = Math.floor(s / 60);
+    const rem = Math.floor(s % 60);
+    return `${m}분 ${String(rem).padStart(2, '0')}초`;
+  }
+
+  function stopScanTimers() {
+    if (scanPollTimer) { clearTimeout(scanPollTimer); scanPollTimer = null; }
+    if (scanElapsedTimer) { clearInterval(scanElapsedTimer); scanElapsedTimer = null; }
+  }
+
+  function renderScanJob(job) {
+    if (!job) return;
+    $('scanProgWrap').hidden = false;
+    $('scanProgStage').textContent = job.stage_label || job.status;
+    $('scanProgStage').style.color =
+      job.status === 'completed' ? 'var(--green)'
+      : (job.status === 'failed' || job.status === 'cancelled') ? 'var(--red)'
+      : 'var(--accent)';
+    $('scanProgFile').textContent = job.current_file || '';
+    $('scanProgCount').textContent = job.total > 0 ? `${job.current} / ${job.total}` : '—';
+    const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+    $('scanProgFill').style.width = `${pct}%`;
+    $('scanProgElapsed').textContent = formatElapsed(job.elapsed_sec);
+
+    const details = [];
+    if (job.raw_total > 0 || job.edited_total > 0) {
+      details.push(`원본 ${job.raw_total}장 · 보정본 ${job.edited_total}장`);
+    }
+    if (!job.full_visual_scan && job.raw_total > 0 && (job.raw_candidates > 0 || job.raw_skipped > 0)) {
+      details.push(`후보 ${job.raw_candidates}장 검증 · 무관 원본 ${job.raw_skipped}장 생략`);
+    }
+    if (job.error) {
+      details.push(`오류: ${job.error}`);
+    }
+    $('scanProgDetail').textContent = details.join(' · ');
+
+    const isActive = job.status === 'running' || job.status === 'cancelling';
+    $('scanBtn').disabled = isActive;
+    $('scanBtn').textContent = isActive ? '스캔 중…' : '자동 매칭 스캔';
+    $('scanCancelBtn').hidden = !isActive;
+    $('scanCancelBtn').disabled = job.status === 'cancelling';
+  }
+
+  async function pollScanStatus(jobId) {
+    try {
+      const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : '';
+      const data = await apiJson(`/api/scan/status${qs}`);
+      const job = data.job;
+      if (!job) {
+        stopScanTimers();
+        return;
+      }
+      activeScanJobId = job.job_id;
+      scanStartClientMs = Date.now() - (Number(job.elapsed_sec) || 0) * 1000;
+      renderScanJob(job);
+
+      if (job.status === 'running' || job.status === 'cancelling') {
+        scanPollTimer = setTimeout(() => pollScanStatus(activeScanJobId), 400);
+        return;
+      }
+
+      stopScanTimers();
+      if (job.status === 'completed') {
+        await openDataset(job.dataset_name);
+        state.filter = 'all';
+        renderAll();
+        await refreshDatasetList();
+        const s = job.summary || {};
+        const skipMsg = (job.scan_stats && job.scan_stats.raw_skipped > 0)
+          ? ` (원본 ${job.scan_stats.raw_skipped}장 생략)`
+          : '';
+        toast(`스캔 완료: 자동 ${s.auto_matched ?? 0} · 검수 ${s.needs_review ?? 0} · ref ${s.reference_only ?? 0}${skipMsg}`, 4000);
+      } else if (job.status === 'cancelled') {
+        toast('스캔이 취소되었습니다.', 3000);
+      } else if (job.status === 'failed') {
+        toast('스캔 실패: ' + (job.error || '알 수 없는 오류'), 4500);
+      }
+    } catch (err) {
+      stopScanTimers();
+      $('scanBtn').disabled = false;
+      $('scanBtn').textContent = '자동 매칭 스캔';
+      $('scanCancelBtn').hidden = true;
+      toast('스캔 상태 조회 실패: ' + err.message, 3500);
+    }
+  }
+
+  function startElapsedTicker() {
+    if (scanElapsedTimer) clearInterval(scanElapsedTimer);
+    scanElapsedTimer = setInterval(() => {
+      if (scanStartClientMs !== null) {
+        $('scanProgElapsed').textContent = formatElapsed((Date.now() - scanStartClientMs) / 1000);
+      }
+    }, 500);
+  }
+
+  async function checkActiveScanJob() {
+    try {
+      const data = await apiJson('/api/scan/status');
+      const job = data.job;
+      if (job && (job.status === 'running' || job.status === 'cancelling')) {
+        activeScanJobId = job.job_id;
+        scanStartClientMs = Date.now() - (Number(job.elapsed_sec) || 0) * 1000;
+        renderScanJob(job);
+        startElapsedTicker();
+        pollScanStatus(job.job_id);
+      }
+    } catch (_) {}
+  }
+
+  $('scanCancelBtn').addEventListener('click', async () => {
+    if (!activeScanJobId) return;
+    $('scanCancelBtn').disabled = true;
+    try {
+      const res = await apiJson('/api/scan/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_id: activeScanJobId }),
+      });
+      if (res.job) renderScanJob(res.job);
+    } catch (err) {
+      toast('취소 요청 실패: ' + err.message, 3000);
+      $('scanCancelBtn').disabled = false;
+    }
+  });
+
   $('scanForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const cleanedRaw = cleanFolderPath($('rawDirIn').value);
+    const cleanedEdited = cleanFolderPath($('editedDirIn').value);
+    $('rawDirIn').value = cleanedRaw;
+    $('editedDirIn').value = cleanedEdited;
+
     const btn = $('scanBtn');
     btn.disabled = true;
-    const origLabel = btn.textContent;
-    btn.textContent = '스캔 중…';
+    btn.textContent = '스캔 시작 중…';
     try {
       const payload = {
         dataset_name: $('dsNameIn').value.trim(),
-        raw_dir: $('rawDirIn').value.trim(),
-        edited_dir: $('editedDirIn').value.trim(),
+        raw_dir: cleanedRaw,
+        edited_dir: cleanedEdited,
         profile: $('profileIn').value,
         auto_threshold: parseFloat($('autoThrIn').value) || 0.76,
         review_threshold: parseFloat($('revThrIn').value) || 0.54,
         recursive: true,
+        full_visual_scan: $('fullVisualScanIn').checked,
       };
-      const ds = await apiJson('/api/scan', {
+      const res = await apiJson('/api/scan/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      state.dataset = ds;
-      state.filter = 'all';
-      state.selectedId = ds.items && ds.items[0] ? ds.items[0].id : null;
-      renderAll();
-      await refreshDatasetList();
-      toast(`스캔 완료: 자동 ${ds.summary.auto_matched} · 검수 ${ds.summary.needs_review} · ref ${ds.summary.reference_only}`);
+      activeScanJobId = res.job.job_id;
+      scanStartClientMs = Date.now();
+      renderScanJob(res.job);
+      stopScanTimers();
+      startElapsedTicker();
+      pollScanStatus(activeScanJobId);
     } catch (err) {
-      toast('스캔 실패: ' + err.message, 4000);
-    } finally {
       btn.disabled = false;
-      btn.textContent = origLabel;
+      btn.textContent = '자동 매칭 스캔';
+      toast('스캔 시작 실패: ' + err.message, 4000);
     }
   });
 
@@ -2567,6 +2913,7 @@
 
   loadSystemInfo();
   refreshDatasetList();
+  checkActiveScanJob();
 })();
 </script>
 </body>

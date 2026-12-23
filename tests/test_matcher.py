@@ -7,7 +7,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from aperture_style_lab.dataset.matcher import match_folders, normalize_stem
+from aperture_style_lab.dataset.matcher import (
+    ScanCancelledError,
+    match_folders,
+    normalize_stem,
+)
 from aperture_style_lab.dataset.store import DatasetStore
 
 
@@ -80,6 +84,12 @@ def test_normalize_stem_variants() -> None:
     assert normalize_stem("DSC01001_edit_final.jpg") == ("dsc01001", "dsc01001")
     assert normalize_stem("IMG_5678-보정 (1).png") == ("img_5678", "img5678")
     assert normalize_stem("my_shot_retouched_v2.webp") == ("my_shot", None)
+    assert normalize_stem("DSC05841_edit.jpg") == ("dsc05841", "dsc05841")
+    assert normalize_stem("IMG_1234-2.jpg") == ("img_1234", "img1234")
+    assert normalize_stem("IMG_1234-Edit-2.jpg") == ("img_1234", "img1234")
+    assert normalize_stem("IMG_001_ed.jpg") == ("img_001", None)
+    assert normalize_stem("photo_retouch.jpg") == ("photo", None)
+    assert normalize_stem("photo_보정본.jpg") == ("photo", None)
 
 
 def test_color_invariant_matching_and_reference_only(tmp_path: Path) -> None:
@@ -125,7 +135,7 @@ def test_color_invariant_matching_and_reference_only(tmp_path: Path) -> None:
     _save_with_exif(_make_scene(4), edited_dir / "pinterest_ref_01.jpg", "2026:12:01 10:20:00")
     _make_scene(5).save(edited_dir / "DSC01006_edit.jpg", format="JPEG", quality=90)
 
-    ds = match_folders(raw_dir, edited_dir, dataset_name="synthetic_test")
+    ds = match_folders(raw_dir, edited_dir, dataset_name="synthetic_test", full_visual_scan=True)
     items_by_name = {it["edited"]["filename"]: it for it in ds["items"]}
 
     expected_pairs = {
@@ -164,3 +174,93 @@ def test_color_invariant_matching_and_reference_only(tmp_path: Path) -> None:
     changed, summary = store.bulk_confirm("synthetic_test", min_confidence=0.76)
     assert changed == loaded["summary"]["auto_matched"]
     assert summary["confirmed"] == changed
+
+
+def test_fast_filename_first_skips_unrelated_raws(tmp_path: Path, monkeypatch) -> None:
+    from aperture_style_lab.dataset import matcher as matcher_mod
+
+    raw_dir = tmp_path / "raw"
+    edited_dir = tmp_path / "edited"
+    raw_dir.mkdir()
+    edited_dir.mkdir()
+
+    # Matching raw files
+    _make_scene(0).save(raw_dir / "DSC05841.jpg", format="JPEG", quality=92)
+    _make_scene(1).save(raw_dir / "IMG_1234.jpg", format="JPEG", quality=92)
+    # Misleading filename raw (visually different)
+    _make_scene(6).save(raw_dir / "DSC05842.jpg", format="JPEG", quality=92)
+    # Unrelated raw files that must NEVER be opened in fast mode
+    unrelated_names = [f"UNREL_{i:04d}.jpg" for i in range(1, 21)]
+    for name in unrelated_names:
+        _make_scene(7).save(raw_dir / name, format="JPEG", quality=85)
+
+    # Edits
+    _apply_heavy_grade(_make_scene(0), (1.18, 1.0, 0.82)).save(edited_dir / "DSC05841_edit.jpg", quality=92)
+    _apply_heavy_grade(_make_scene(1), (0.9, 1.05, 1.15)).save(edited_dir / "IMG_1234-2.jpg", quality=92)
+    # Misleading filename (visually unrelated scene 4) -> must become reference_only
+    _make_scene(4).save(edited_dir / "DSC05842_retouch.jpg", quality=92)
+    # Completely renamed photo of scene 0 -> becomes reference_only in fast mode
+    _make_scene(5).save(edited_dir / "completely_renamed.jpg", quality=92)
+
+    opened_paths: list[str] = []
+    real_loader = matcher_mod.load_image_safe
+
+    def _spy_loader(path, *args, **kwargs):
+        opened_paths.append(Path(path).name)
+        return real_loader(path, *args, **kwargs)
+
+    monkeypatch.setattr(matcher_mod, "load_image_safe", _spy_loader)
+
+    events: list[dict] = []
+    ds = match_folders(raw_dir, edited_dir, dataset_name="fast_test", progress_cb=events.append)
+
+    for unrel in unrelated_names:
+        assert unrel not in opened_paths, f"Unrelated raw file should not be opened: {unrel}"
+
+    assert ds["scan_stats"]["mode"] == "filename_first"
+    assert ds["scan_stats"]["raw_discovered"] == 23
+    assert ds["scan_stats"]["raw_loaded"] == 3
+    assert ds["scan_stats"]["raw_skipped"] == 20
+    assert any(ev["stage"] == "indexing" for ev in events)
+    assert any(ev["stage"] == "loading_edited" for ev in events)
+    assert any(ev["stage"] == "loading_raw" for ev in events)
+    assert any(ev["stage"] == "matching" for ev in events)
+
+    by_name = {it["edited"]["filename"]: it for it in ds["items"]}
+    assert by_name["DSC05841_edit.jpg"]["matched_raw_filename"] == "DSC05841.jpg"
+    assert by_name["IMG_1234-2.jpg"]["matched_raw_filename"] == "IMG_1234.jpg"
+    assert by_name["DSC05842_retouch.jpg"]["auto_status"] == "reference_only"
+    assert by_name["completely_renamed.jpg"]["auto_status"] == "reference_only"
+
+
+def test_nested_edited_dir_auto_excluded(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "촬영사진모음"
+    edited_dir = raw_dir / "보정후"
+    raw_dir.mkdir()
+    edited_dir.mkdir()
+
+    _make_scene(0).save(raw_dir / "DSC01001.jpg", quality=92)
+    _apply_heavy_grade(_make_scene(0), (1.15, 1.0, 0.85)).save(edited_dir / "DSC01001_edit.jpg", quality=92)
+
+    ds = match_folders(raw_dir, edited_dir, dataset_name="nested_test")
+    assert ds["scan_stats"]["excluded_nested_edited"] is True
+    assert ds["scan_stats"]["raw_discovered"] == 1
+    assert ds["scan_stats"]["edited_discovered"] == 1
+    assert ds["items"][0]["matched_raw_filename"] == "DSC01001.jpg"
+
+
+def test_scan_cancellation(tmp_path: Path) -> None:
+    import threading
+    import pytest
+
+    raw_dir = tmp_path / "raw"
+    edited_dir = tmp_path / "edited"
+    raw_dir.mkdir()
+    edited_dir.mkdir()
+    _make_scene(0).save(raw_dir / "DSC01001.jpg", quality=92)
+    _make_scene(0).save(edited_dir / "DSC01001_edit.jpg", quality=92)
+
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(ScanCancelledError):
+        match_folders(raw_dir, edited_dir, dataset_name="cancel_test", cancel_event=ev)

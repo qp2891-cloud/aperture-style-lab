@@ -8,6 +8,9 @@ extraction, and missing codecs return structured warnings/errors instead of cras
 from __future__ import annotations
 
 import io
+import os
+import threading
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +59,10 @@ try:
     _HAS_EXIFREAD = True
 except Exception:
     _HAS_EXIFREAD = False
+
+
+class ScanCancelledError(Exception):
+    """Raised when a folder scan or matching job is cancelled by the user."""
 
 
 @dataclass
@@ -112,32 +119,53 @@ def classify_format_family(path: Path) -> str:
     return "standard"
 
 
-def scan_image_files(folder: Path, recursive: bool = True) -> list[Path]:
+def scan_image_files(
+    folder: Path,
+    recursive: bool = True,
+    *,
+    exclude_dirs: Optional[Iterable[Path | str]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> list[Path]:
     """Return deterministically sorted supported image paths inside folder."""
     root = Path(folder)
     if not root.exists() or not root.is_dir():
         raise ValueError(f"Directory does not exist or is not a folder: {root}")
 
+    root_norm = os.path.normcase(os.path.realpath(str(root)))
+    excluded_norm_dirs: set[str] = set()
+    if exclude_dirs:
+        for d in exclude_dirs:
+            norm = os.path.normcase(os.path.realpath(str(Path(d))))
+            if norm != root_norm:
+                excluded_norm_dirs.add(norm)
+
     results: list[Path] = []
-    if recursive:
-        for p in root.rglob("*"):
-            if not p.is_file():
-                continue
-            rel_parts = p.relative_to(root).parts
-            if any(part in _SKIP_DIR_NAMES or part.startswith("._") for part in rel_parts):
-                continue
-            if p.name.startswith("."):
-                continue
-            if p.suffix.lower() in ALL_IMAGE_EXTS:
-                results.append(p)
-    else:
-        for p in root.iterdir():
-            if not p.is_file():
-                continue
-            if p.name.startswith(".") or p.name.startswith("._"):
-                continue
-            if p.suffix.lower() in ALL_IMAGE_EXTS:
-                results.append(p)
+    stack: list[Path] = [root]
+    while stack:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanCancelledError("Scan cancelled by user.")
+        cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ScanCancelledError("Scan cancelled by user.")
+                    name = entry.name
+                    if name.startswith(".") or name.startswith("._") or name in _SKIP_DIR_NAMES:
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if recursive:
+                                entry_norm = os.path.normcase(os.path.realpath(entry.path))
+                                if entry_norm not in excluded_norm_dirs:
+                                    stack.append(Path(entry.path))
+                        elif entry.is_file():
+                            if os.path.splitext(name)[1].lower() in ALL_IMAGE_EXTS:
+                                results.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
 
     results.sort(key=lambda item: str(item).lower())
     return results
