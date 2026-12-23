@@ -124,3 +124,44 @@ def test_web_api_end_to_end_and_thumb_security(tmp_path: Path) -> None:
         params={"dataset": "api_demo", "path": str(outside_img), "max_side": 200},
     )
     assert r_deny.status_code == 403
+
+    # Step 2: Golden verification endpoint
+    r_gv = client.post("/api/golden-verify")
+    assert r_gv.status_code == 200
+    gv = r_gv.json()
+    assert gv["passed"] is True
+    assert gv["max_feature_err"] < 1e-4
+
+    # Step 2: Start inverse fit job (pair_item is confirmed from bulk_confirm above)
+    r_fit = client.post(
+        "/api/datasets/api_demo/fit",
+        json={"profile": "core13", "steps": 25, "resolution": 128, "prior_weight": 0.05, "device": "cpu"},
+    )
+    assert r_fit.status_code == 200
+    assert r_fit.json()["job"]["status"] in ("running", "completed")
+
+    import time
+
+    fits_payload = None
+    for _ in range(80):
+        r_st = client.get("/api/datasets/api_demo/fit/status", params={"profile": "core13"})
+        assert r_st.status_code == 200
+        body = r_st.json()
+        job = body["job"]
+        assert job["status"] != "failed", f"Fit job failed: {job}"
+        if job["status"] == "completed" and body["fits"] is not None:
+            fits_payload = body["fits"]
+            break
+        time.sleep(0.15)
+    assert fits_payload is not None
+    assert fits_payload["summary"]["fitted_count"] == 1
+
+    # Step 2: Fitted preview JPEG render endpoint
+    r_prev = client.get(
+        "/api/datasets/api_demo/fit/preview",
+        params={"item_id": pair_item["id"], "profile": "core13", "max_side": 160},
+    )
+    assert r_prev.status_code == 200
+    assert r_prev.headers["content-type"] == "image/jpeg"
+    assert len(r_prev.content) > 400
+

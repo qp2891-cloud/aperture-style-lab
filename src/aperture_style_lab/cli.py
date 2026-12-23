@@ -42,6 +42,59 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_golden_verify(args: argparse.Namespace) -> int:
+    from .renderer.golden_verify import run_golden_verification
+
+    report = run_golden_verification()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        status = "PASS" if report["passed"] else "FAIL"
+        print(f"=== Golden Verification: {status} ===")
+        print(f"Gate 1 — 68D Feature Parity (limit < {report['limits']['feature_max_abs_err']:.1e}):")
+        for r in report["feature_parity"]:
+            tag = "PASS" if r["passed"] else "FAIL"
+            print(
+                f"  [{tag}] {r['name']:<28} max_err={r['max_abs_err']:.3e}  heuristic_match={r['heuristic_base_match']}"
+            )
+        print(
+            f"Gate 2 — Renderer Parity (tone < {report['limits']['tone_mae_u8']} u8, "
+            f"full < {report['limits']['full_mae_u8']} u8):"
+        )
+        for r in report["renderer_parity"]:
+            tag = "PASS" if r["passed"] else "FAIL"
+            print(
+                f"  [{tag}] {r['name']:<28} ({r['profile']}) "
+                f"tone_mae={r['tone_mae_u8']:.4f} (PSNR {r['tone_psnr_db']} dB)  "
+                f"full_mae={r['full_mae_u8']:.4f} (PSNR {r['full_psnr_db']} dB)  "
+                f"smooth_mae={r['smooth_full_mae_u8']:.4f}"
+            )
+    return 0 if report["passed"] else 1
+
+
+def _cmd_fit(args: argparse.Namespace) -> int:
+    from .renderer.inverse_fit import fit_dataset
+
+    store = DatasetStore()
+
+    def _on_progress(cur: int, total: int, name: str) -> None:
+        print(f"[{cur}/{total}] Fitting {name} ...", flush=True)
+
+    payload = fit_dataset(
+        store,
+        args.dataset,
+        profile=args.profile,
+        steps=args.steps,
+        resolution=args.resolution,
+        prior_weight=args.prior_weight,
+        reg_weight=args.reg_weight,
+        device=args.device,
+        progress_cb=_on_progress,
+    )
+    print(json.dumps(payload["summary"], ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     url = f"http://{args.host}:{args.port}"
     if args.open:
@@ -70,6 +123,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--review-threshold", type=float, default=0.54)
     p_scan.add_argument("--no-recursive", action="store_true")
     p_scan.set_defaults(func=_cmd_scan)
+
+    p_gv = sub.add_parser("golden-verify", help="Verify 68D feature and 3-sample JS/PyTorch renderer parity")
+    p_gv.add_argument("--json", action="store_true", help="Output raw JSON report")
+    p_gv.set_defaults(func=_cmd_golden_verify)
+
+    p_fit = sub.add_parser("fit", help="Inverse-fit Aperture sliders on confirmed pairs of a dataset")
+    p_fit.add_argument("--dataset", required=True, help="Saved dataset name")
+    p_fit.add_argument("--profile", choices=("core13", "full40"), default=DEFAULT_PROFILE)
+    p_fit.add_argument("--steps", type=int, default=220)
+    p_fit.add_argument("--resolution", type=int, default=384)
+    p_fit.add_argument("--prior-weight", type=float, default=0.08)
+    p_fit.add_argument("--reg-weight", type=float, default=0.004)
+    p_fit.add_argument("--device", default="auto", help="auto | cuda | cpu")
+    p_fit.set_defaults(func=_cmd_fit)
 
     p_serve = sub.add_parser("serve", help="Run the local darkroom review studio web UI")
     p_serve.add_argument("--host", default="127.0.0.1")

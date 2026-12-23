@@ -618,6 +618,76 @@
     transition: opacity 0.18s, transform 0.18s;
   }
   #toast.show { opacity: 1; transform: translateY(0); }
+
+  /* Step tabs & Step 2 views */
+  button.step-pill { cursor: pointer; font-family: inherit; }
+  button.step-pill:hover { border-color: var(--border-hi); color: var(--text); }
+  .fit-grid-form {
+    display: grid;
+    grid-template-columns: 150px 110px 110px 130px 110px auto;
+    gap: 10px;
+    align-items: end;
+  }
+  @media (max-width: 1100px) { .fit-grid-form { grid-template-columns: 1fr 1fr; } }
+  .verify-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 10px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  .verify-table th, .verify-table td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+  }
+  .verify-table th { color: var(--muted); font-weight: 600; font-family: var(--font); }
+  .prog-wrap {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .prog-track {
+    height: 8px;
+    border-radius: 99px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .prog-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #c97f19, #f5b942);
+    transition: width 0.25s ease;
+  }
+  .fit-results-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(560px, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 640px) { .fit-results-grid { grid-template-columns: 1fr; } }
+  .triple-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 2px;
+    background: #07080b;
+  }
+  .slider-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .s-chip {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .s-chip b { color: var(--text); }
 </style>
 </head>
 <body>
@@ -630,8 +700,8 @@
     </div>
   </div>
   <nav class="step-nav" aria-label="워크플로 단계">
-    <span class="step-pill active">Step 1 · 데이터셋 구축·검수</span>
-    <span class="step-pill">Step 2 · 미분가능 렌더러·역추정 (예정)</span>
+    <button type="button" class="step-pill active" id="tabStep1" data-tab="step1">Step 1 · 데이터셋 구축·검수</button>
+    <button type="button" class="step-pill" id="tabStep2" data-tab="step2">Step 2 · 미분가능 렌더러·역추정</button>
     <span class="step-pill">Step 3 · 학습·ONNX·A/B 평가 (예정)</span>
   </nav>
   <div class="meta-badges" id="sysBadges">
@@ -640,6 +710,7 @@
 </header>
 
 <main>
+  <div id="viewStep1">
   <!-- Scan & Dataset Panel -->
   <section class="card-panel">
     <div class="panel-title-row">
@@ -723,6 +794,78 @@
       <p>위 입력란에 <b>원본 폴더(촬영사진모음)</b>와 <b>보정후 폴더(보정본 + 레퍼런스)</b> 경로를 넣고<br /><b>자동 매칭 스캔</b>을 누르면 색감 불변 유사도로 1:1 매칭 및 <code>reference_only</code> 자동 분류가 시작됩니다.</p>
     </div>
   </section>
+  </div><!-- /viewStep1 -->
+
+  <div id="viewStep2" hidden>
+    <!-- Golden Verification Card -->
+    <section class="card-panel">
+      <div class="panel-title-row">
+        <h2>🧪 골든 샘플 검증 (68D 피처 추출기 + 골든 3장 JS↔PyTorch 오차 게이트)</h2>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span id="gvBadge" class="badge b-pending">미실행</span>
+          <button type="button" class="primary sm" id="gvRunBtn">골든 3장 + 68D 피처 검증 실행</button>
+        </div>
+      </div>
+      <div id="gvResult" style="font-size:12px;color:var(--muted);">
+        <code>aperture-world-portrait-hd</code> 수식과 PyTorch 미분가능 렌더러 및 68D 피처 추출기의 일치도를 Node.js 레퍼런스와 직접 대조합니다.
+        (기준: 68D 피처 max_err &lt; 1e-4, 순수 톤 MAE &lt; 0.5/255, 전체 파이프라인 MAE &lt; 1.0/255)
+      </div>
+    </section>
+
+    <!-- Inverse Fit Runner Card -->
+    <section class="card-panel">
+      <div class="panel-title-row">
+        <h2>🎛️ GPU/CPU 슬라이더 역추정 (확정 쌍 → 최적 슬라이더 + reference_only Style Prior)</h2>
+        <span id="fitDsBadge" class="sys-badge">데이터셋 미선택</span>
+      </div>
+      <form class="fit-grid-form" id="fitForm">
+        <label class="fld">
+          <span>슬라이더 프로필</span>
+          <select id="fitProfileIn">
+            <option value="core13" selected>core13 (기본 13개)</option>
+            <option value="full40">full40 (HSL+Curve 40개)</option>
+          </select>
+        </label>
+        <label class="fld">
+          <span>최적화 스텝</span>
+          <input type="number" id="fitStepsIn" min="20" max="2000" step="10" value="220" />
+        </label>
+        <label class="fld">
+          <span>작업 해상도(px)</span>
+          <input type="number" id="fitResIn" min="64" max="1024" step="32" value="384" />
+        </label>
+        <label class="fld">
+          <span>Style Prior 가중치</span>
+          <input type="number" id="fitPriorIn" min="0" max="2" step="0.01" value="0.08" />
+        </label>
+        <label class="fld">
+          <span>디바이스</span>
+          <select id="fitDevIn">
+            <option value="auto" selected>auto (CUDA 우선)</option>
+            <option value="cuda">cuda</option>
+            <option value="cpu">cpu</option>
+          </select>
+        </label>
+        <button type="submit" class="primary" id="fitStartBtn">역추정 시작</button>
+      </form>
+      <div class="prog-wrap" id="fitProgWrap" hidden>
+        <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);">
+          <span id="fitProgLabel">대기 중…</span>
+          <b id="fitProgCount" style="font-family:var(--mono);color:var(--text);">0 / 0</b>
+        </div>
+        <div class="prog-track"><div class="prog-fill" id="fitProgFill"></div></div>
+      </div>
+    </section>
+
+    <div class="stats-row" id="fitStatsRow" hidden></div>
+
+    <section id="fitResultsContainer">
+      <div class="empty-state">
+        <h3>역추정 결과가 아직 없습니다</h3>
+        <p>Step 1에서 원본↔보정본 쌍을 <b>확정(A)</b>한 뒤, 위에서 <b>역추정 시작</b>을 누르면<br />사진별 <b>원본 | 역추정 렌더 | 실제 보정본</b> 3-up 비교와 최적 슬라이더 값이 표시됩니다.</p>
+      </div>
+    </section>
+  </div><!-- /viewStep2 -->
 </main>
 
 <!-- Before/After Split Comparison Modal -->
@@ -1270,6 +1413,7 @@
       if (state.modalItemId) closeCompareModal();
       return;
     }
+    if (activeTab !== 'step1') return;
     if (!state.dataset) return;
     const key = e.key.toLowerCase();
     if (key === 'j' || e.key === 'ArrowDown') {
@@ -1289,6 +1433,216 @@
       e.preventDefault();
       if (state.modalItemId) closeCompareModal();
       else openCompareModal(state.selectedId);
+    }
+  });
+
+  // Step 2 tab switching & Golden Verify / Inverse Fit UI
+  let activeTab = 'step1';
+  let fitPollTimer = null;
+
+  function switchTab(tab) {
+    activeTab = tab;
+    $('viewStep1').hidden = tab !== 'step1';
+    $('viewStep2').hidden = tab !== 'step2';
+    $('tabStep1').classList.toggle('active', tab === 'step1');
+    $('tabStep2').classList.toggle('active', tab === 'step2');
+    if (tab === 'step2') {
+      syncStep2DatasetBadge();
+      if (state.dataset) refreshFitStatus();
+    }
+  }
+
+  function syncStep2DatasetBadge() {
+    if (!state.dataset) {
+      $('fitDsBadge').textContent = '데이터셋 미선택';
+      return;
+    }
+    const s = state.dataset.summary || {};
+    $('fitDsBadge').textContent = `${state.dataset.name} · 확정 ${s.confirmed ?? 0}쌍 · ref ${s.reference_only ?? 0}장`;
+  }
+
+  $('tabStep1').addEventListener('click', () => switchTab('step1'));
+  $('tabStep2').addEventListener('click', () => switchTab('step2'));
+  $('fitProfileIn').addEventListener('change', () => { if (state.dataset) refreshFitStatus(); });
+
+  $('gvRunBtn').addEventListener('click', async () => {
+    const btn = $('gvRunBtn');
+    btn.disabled = true;
+    btn.textContent = '검증 실행 중…';
+    $('gvBadge').className = 'badge b-review';
+    $('gvBadge').textContent = '검증 중';
+    try {
+      const rep = await apiJson('/api/golden-verify', { method: 'POST' });
+      $('gvBadge').className = rep.passed ? 'badge b-confirmed' : 'badge b-rejected';
+      $('gvBadge').textContent = rep.passed ? '✓ PASS' : '✕ FAIL';
+
+      const featRows = (rep.feature_parity || []).map((r) => `<tr>
+        <td>${esc(r.name)}</td>
+        <td>68D feature</td>
+        <td>${r.max_abs_err.toExponential(2)}</td>
+        <td>${r.heuristic_base_match ? '일치' : '불일치'}</td>
+        <td><span class="badge ${r.passed ? 'b-confirmed' : 'b-rejected'}">${r.passed ? 'PASS' : 'FAIL'}</span></td>
+      </tr>`).join('');
+
+      const rendRows = (rep.renderer_parity || []).map((r) => `<tr>
+        <td>${esc(r.name)} (${esc(r.profile)})</td>
+        <td>Tone MAE: ${r.tone_mae_u8.toFixed(4)} (${r.tone_psnr_db} dB)</td>
+        <td>Full MAE: ${r.full_mae_u8.toFixed(4)} (${r.full_psnr_db} dB)</td>
+        <td>Smooth: ${r.smooth_full_mae_u8.toFixed(4)}</td>
+        <td><span class="badge ${r.passed ? 'b-confirmed' : 'b-rejected'}">${r.passed ? 'PASS' : 'FAIL'}</span></td>
+      </tr>`).join('');
+
+      $('gvResult').innerHTML = `
+        <div style="margin-bottom:6px;color:var(--text);">
+          68D 최대 오차: <b style="font-family:var(--mono)">${rep.max_feature_err.toExponential(2)}</b> ·
+          순수 톤 최대 MAE: <b style="font-family:var(--mono)">${rep.max_tone_mae_u8.toFixed(4)}/255</b> ·
+          전체 파이프라인 최대 MAE: <b style="font-family:var(--mono)">${rep.max_full_mae_u8.toFixed(4)}/255</b>
+        </div>
+        <table class="verify-table">
+          <thead><tr><th>샘플</th><th>Gate 1 / Tone</th><th>Max Err / Full</th><th>Heuristic / Smooth</th><th>결과</th></tr></thead>
+          <tbody>${featRows}${rendRows}</tbody>
+        </table>
+      `;
+      toast(rep.passed ? '골든 검증 통과 (68D 피처 + 렌더러 3장)' : '골든 검증 실패 — 표를 확인하세요');
+    } catch (err) {
+      $('gvBadge').className = 'badge b-rejected';
+      $('gvBadge').textContent = '오류';
+      $('gvResult').textContent = '검증 실패: ' + err.message;
+      toast('골든 검증 오류: ' + err.message, 4000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '골든 3장 + 68D 피처 검증 실행';
+    }
+  });
+
+  function renderFitResults(fits) {
+    if (!fits || !fits.items || !fits.items.length) {
+      $('fitStatsRow').hidden = true;
+      $('fitResultsContainer').innerHTML = `<div class="empty-state"><h3>역추정 결과가 아직 없습니다</h3><p>Step 1에서 원본↔보정본 쌍을 <b>확정(A)</b>한 뒤, 위에서 <b>역추정 시작</b>을 눌러 주세요.</p></div>`;
+      return;
+    }
+    const s = fits.summary || {};
+    $('fitStatsRow').hidden = false;
+    $('fitStatsRow').innerHTML = [
+      `<span class="stat-chip c-green">완료 <b>${s.fitted_count ?? 0}</b></span>`,
+      `<span class="stat-chip c-blue">aligned <b>${s.aligned_count ?? 0}</b></span>`,
+      `<span class="stat-chip c-purple">histogram_only <b>${s.histogram_only_count ?? 0}</b></span>`,
+      `<span class="stat-chip">ref Prior <b>${s.reference_only_prior_count ?? 0}</b></span>`,
+      `<span class="stat-chip c-amber">평균 PSNR <b>${s.avg_psnr_db ?? '—'} dB</b></span>`,
+      `<span class="stat-chip">평균 MAE <b>${s.avg_mae_u8 ?? '—'}</b></span>`,
+      `<span class="stat-chip">디바이스 <b>${esc(fits.device || 'cpu')}</b></span>`,
+    ].join('');
+
+    const dsName = fits.dataset_name;
+    const prof = fits.profile || 'core13';
+    const previewKeys = ['exp', 'con', 'high', 'shad', 'white', 'black', 'temp', 'tint', 'vib', 'sat', 'clarity', 'sharp', 'vig'];
+
+    const cards = fits.items.map((it) => {
+      const m = it.metrics || {};
+      const alignBadge = it.alignment_mode === 'aligned'
+        ? '<span class="badge b-blue">aligned</span>'
+        : '<span class="badge b-ref">histogram_only</span>';
+      const metricText = it.alignment_mode === 'aligned'
+        ? `PSNR ${m.psnr_db ?? '—'} dB · MAE ${m.mae_u8 ?? '—'}`
+        : `hist L1 ${m.hist_l1 ?? '—'}`;
+      const chips = previewKeys
+        .filter((k) => Math.abs((it.sliders || {})[k] || 0) >= 0.5)
+        .map((k) => `<span class="s-chip">${esc(k)} <b>${it.sliders[k] > 0 ? '+' : ''}${it.sliders[k]}</b></span>`)
+        .join('');
+      const extraCnt = Object.keys(it.sliders || {}).filter((k) => !previewKeys.includes(k) && Math.abs(it.sliders[k] || 0) >= 0.5).length;
+      const extraChip = extraCnt > 0 ? `<span class="s-chip">+HSL/Curve <b>${extraCnt}</b>개</span>` : '';
+      const prevUrl = `/api/datasets/${encodeURIComponent(dsName)}/fit/preview?item_id=${encodeURIComponent(it.item_id)}&profile=${encodeURIComponent(prof)}&max_side=420`;
+      return `<article class="pair-card">
+        <div class="pair-head">
+          <div class="badges">${alignBadge}<span class="sys-badge">${esc(it.edited_filename)}</span></div>
+          <span class="conf-num">${esc(metricText)}</span>
+        </div>
+        <div class="triple-row">
+          <div class="thumb-box">
+            <img loading="lazy" src="${thumbUrl(dsName, it.raw_path, 360)}" alt="원본" />
+            <span class="thumb-tag">원본</span>
+          </div>
+          <div class="thumb-box">
+            <img loading="lazy" src="${prevUrl}" alt="역추정 렌더" />
+            <span class="thumb-tag edit">역추정 렌더</span>
+          </div>
+          <div class="thumb-box">
+            <img loading="lazy" src="${thumbUrl(dsName, it.edited_path, 360)}" alt="실제 보정본" />
+            <span class="thumb-tag ref">실제 보정본</span>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="slider-chips">${chips || '<span class="s-chip">변화 없음 (0)</span>'}${extraChip}</div>
+        </div>
+      </article>`;
+    }).join('');
+
+    $('fitResultsContainer').innerHTML = `<div class="fit-results-grid">${cards}</div>`;
+  }
+
+  async function refreshFitStatus() {
+    if (!state.dataset) return;
+    syncStep2DatasetBadge();
+    const prof = $('fitProfileIn').value;
+    try {
+      const data = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/fit/status?profile=${encodeURIComponent(prof)}`);
+      const job = data.job;
+      if (job && job.status === 'running') {
+        $('fitProgWrap').hidden = false;
+        const pct = job.total > 0 ? Math.round((job.current / job.total) * 100) : 0;
+        $('fitProgLabel').textContent = `역추정 진행 중: ${job.current_file || '준비 중…'}`;
+        $('fitProgCount').textContent = `${job.current} / ${job.total}`;
+        $('fitProgFill').style.width = `${pct}%`;
+        $('fitStartBtn').disabled = true;
+        clearTimeout(fitPollTimer);
+        fitPollTimer = setTimeout(refreshFitStatus, 900);
+      } else {
+        clearTimeout(fitPollTimer);
+        $('fitStartBtn').disabled = false;
+        if (job && job.status === 'failed') {
+          $('fitProgWrap').hidden = false;
+          $('fitProgLabel').textContent = `실패: ${job.error || '알 수 없는 오류'}`;
+          $('fitProgFill').style.width = '0%';
+        } else if (job && job.status === 'completed') {
+          $('fitProgWrap').hidden = false;
+          $('fitProgLabel').textContent = '역추정 완료!';
+          $('fitProgCount').textContent = `${job.total} / ${job.total}`;
+          $('fitProgFill').style.width = '100%';
+        } else {
+          $('fitProgWrap').hidden = true;
+        }
+        renderFitResults(data.fits);
+      }
+    } catch (err) {
+      toast('역추정 상태 조회 실패: ' + err.message);
+    }
+  }
+
+  $('fitForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.dataset) {
+      toast('먼저 Step 1에서 데이터셋을 스캔하거나 불러와 주세요.');
+      return;
+    }
+    $('fitStartBtn').disabled = true;
+    try {
+      const payload = {
+        profile: $('fitProfileIn').value,
+        steps: parseInt($('fitStepsIn').value, 10) || 220,
+        resolution: parseInt($('fitResIn').value, 10) || 384,
+        prior_weight: parseFloat($('fitPriorIn').value) || 0.0,
+        device: $('fitDevIn').value,
+      };
+      await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/fit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      toast('슬라이더 역추정을 시작했습니다.');
+      refreshFitStatus();
+    } catch (err) {
+      $('fitStartBtn').disabled = false;
+      toast('역추정 시작 실패: ' + err.message, 4000);
     }
   });
 
