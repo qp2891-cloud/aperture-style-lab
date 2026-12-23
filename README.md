@@ -1,7 +1,7 @@
 # aperture-style-lab
 
 `aperture-world-portrait-hd`용 **로컬 AI 색감·톤 스타일 학습 스튜디오**입니다.  
-원본(`촬영사진모음`)과 보정본/레퍼런스(`보정후`) 폴더를 지정하면 자동으로 쌍을 매칭·검수하고, 미분 가능 톤 렌더러로 최적 슬라이더를 역추정한 뒤 Step 3에서 경량 ONNX 모델(`style_model.onnx` + `style_manifest.json`)을 내보냅니다.
+원본(`촬영사진모음`)과 보정본/레퍼런스(`보정후`) 폴더를 지정하면 자동으로 쌍을 매칭·검수하고, 미분 가능 톤 렌더러로 최적 슬라이더를 역추정한 뒤, 경량 ONNX 모델(`style_model.onnx` + `style_manifest.json`)로 내보내고 A/B 선호도 학습(DPO)으로 계속 다듬을 수 있습니다.
 
 > **Read-Only 보장**: 기존 웹 앱 저장소(`aperture-world-portrait-hd`)는 계약(Contract) 참고용으로만 사용되며 절대 수정하지 않습니다.
 
@@ -10,7 +10,15 @@
 - [x] **Foundation & Contract**: `contracts/aperture_contract_v1.json` (`core13` 기본 + `full40` 확장), `contracts/reference_feature_extractor.js`, 68D 피처 추출기(JS↔Python 오차 `< 1e-4` 검증)
 - [x] **Step 1. 자동 데이터셋 구축 & 로컬 검수 UI**: 다중 포맷 안전 로더(JPG/PNG/WebP + HEIC/RAW 폴백), 3단계 색감-불변 1:1 매칭 엔진, `reference_only` 자동 분류, FastAPI 다크룸 검수 UI
 - [x] **Step 2. 미분 가능 톤 렌더러 & 슬라이더 역추정(Inverse Fitting)**: `contracts/reference_tone_renderer.js`, `aperture_torch.py` (`core13`/`full40`, 이중 `softProtectHighlights`, HSL/Curve, clarity/sharp/vig), 통합 `golden_verify.py` (68D 피처 + 골든 3장 렌더러 오차 검증), GPU/CPU 역추정 및 `reference_only` Style Prior 정규화, UI Step 2 탭
-- [ ] **Step 3. 스타일 예측 모델 학습, ONNX 내보내기 & 선호도 튜닝(DPO/RLHF)**: Residual MLP(`<100KB`), `feedback_logs.jsonl` 스키마 & A/B 비교 UI 훅
+- [x] **Step 3. 스타일 예측 모델 학습, `<100KB` ONNX 내보내기 & 선호도 튜닝(DPO/RLHF)**: Residual MLP (`68→64→64→D`, 표준화·바운드 내장), 2단계 학습(Stage A 회귀 + Stage B 미분가능 렌더러 E2E), Opset 17 FP32 단일 파일 ONNX + `style_manifest.json`, `feedback_logs.jsonl` 스키마 & A/B 비교 UI 훅 + 연속형 DPO 미세조정
+
+## 최종 산출물 플러그인 패키지
+
+```text
+exports/<style_name>/
+├── style_model.onnx      # FP32 · Opset 17 · 단일 파일 (외부 .data 없음, ~55-65 KB < 100 KB)
+└── style_manifest.json   # schema_version, 68D 입력 규격, 출력 슬라이더 키/범위, SHA-256, 학습 통계
+```
 
 ## Windows (RTX 5070 Ti) 빠른 시작
 
@@ -39,7 +47,16 @@ aperture-style-lab golden-verify
 # Step 2: 확정 쌍 슬라이더 역추정 (RTX 5070 Ti GPU 자동 활용)
 aperture-style-lab fit --dataset my_portrait --profile core13 --steps 220 --resolution 384 --prior-weight 0.08
 
-# 로컬 검수·역추정 UI 실행
+# Step 3: 2단계 학습 & <100KB ONNX + style_manifest.json 내보내기
+aperture-style-lab train --dataset my_portrait --style warm_portrait --profile core13 --epochs 180 --e2e-epochs 30
+
+# Step 3: 체크포인트 단독 재내보내기
+aperture-style-lab export --checkpoint workspace\datasets\my_portrait\models\warm_portrait\model.pt --style warm_portrait
+
+# Step 3: feedback_logs.jsonl 기반 DPO 선호도 미세조정 및 ONNX 재내보내기
+aperture-style-lab tune-dpo --dataset my_portrait --style warm_portrait --profile core13 --steps 60 --beta 2.0
+
+# 로컬 검수·역추정·학습·A/B 평가 UI 실행
 aperture-style-lab serve --host 127.0.0.1 --port 8765
 ```
 

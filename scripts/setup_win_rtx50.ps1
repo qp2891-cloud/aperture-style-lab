@@ -54,7 +54,7 @@ $venvPip = Join-Path $projectRoot ".venv\Scripts\pip.exe"
 # 4. Install PyTorch CUDA 12.8 (required for Blackwell sm_120) + project extras
 Write-Host "`n[4/5] Installing PyTorch (CUDA 12.8 / cu128) & dependencies..." -ForegroundColor Yellow
 & $venvPip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-& $venvPip install -e ".[formats,dev]" onnx onnxruntime
+& $venvPip install -e ".[formats,dev]" onnx onnxruntime onnxscript
 
 # 5. Smoke test CUDA + sm_120 + format capabilities
 Write-Host "`n[5/5] Running CUDA sm_120 & format capability smoke test..." -ForegroundColor Yellow

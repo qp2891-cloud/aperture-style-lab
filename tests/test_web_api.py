@@ -34,7 +34,7 @@ def test_web_api_end_to_end_and_thumb_security(tmp_path: Path) -> None:
     _make_img(edited_dir / "ref_only.jpg", (80, 180, 230), "circle")
     _make_img(outside_img, (255, 0, 0), "circle")
 
-    app = create_app(workspace_dir=ws)
+    app = create_app(workspace_dir=ws, exports_dir=tmp_path / "exports")
     client = TestClient(app)
 
     # UI & System Info
@@ -164,4 +164,106 @@ def test_web_api_end_to_end_and_thumb_security(tmp_path: Path) -> None:
     assert r_prev.status_code == 200
     assert r_prev.headers["content-type"] == "image/jpeg"
     assert len(r_prev.content) > 400
+
+    # Step 3: Train & export ONNX package
+    r_train = client.post(
+        "/api/datasets/api_demo/train",
+        json={
+            "style_name": "api_style",
+            "profile": "core13",
+            "epochs": 20,
+            "e2e_epochs": 2,
+            "e2e_resolution": 96,
+            "device": "cpu",
+        },
+    )
+    assert r_train.status_code == 200
+    train_report = None
+    for _ in range(100):
+        r_ts = client.get(
+            "/api/datasets/api_demo/train/status",
+            params={"style_name": "api_style", "profile": "core13"},
+        )
+        assert r_ts.status_code == 200
+        tb = r_ts.json()
+        assert tb["job"]["status"] != "failed", f"Train job failed: {tb['job']}"
+        if tb["job"]["status"] == "completed" and tb["report"] is not None:
+            train_report = tb["report"]
+            break
+        time.sleep(0.15)
+    assert train_report is not None
+    assert train_report["export"]["size_bytes"] < 102400
+
+    # Exports listing
+    r_ex = client.get("/api/exports")
+    assert r_ex.status_code == 200
+    assert any(e["style_name"] == "api_style" for e in r_ex.json()["exports"])
+
+    # A/B candidate sampling & rendering
+    r_ab = client.post(
+        "/api/datasets/api_demo/ab/sample",
+        json={"style_name": "api_style", "profile": "core13", "seed": 42},
+    )
+    assert r_ab.status_code == 200
+    ab = r_ab.json()
+    assert len(ab["feature_68d"]) == 68
+
+    r_abr = client.post(
+        "/api/datasets/api_demo/ab/render",
+        json={
+            "photo_path": ab["photo_path"],
+            "profile": "core13",
+            "sliders": ab["candidate_b"],
+            "max_side": 160,
+        },
+    )
+    assert r_abr.status_code == 200
+    assert r_abr.headers["content-type"] == "image/jpeg"
+
+    # A/B render security check (outside path -> 403)
+    r_abr_deny = client.post(
+        "/api/datasets/api_demo/ab/render",
+        json={
+            "photo_path": str(outside_img),
+            "profile": "core13",
+            "sliders": ab["candidate_a"],
+            "max_side": 160,
+        },
+    )
+    assert r_abr_deny.status_code == 403
+
+    # Submit feedback & run DPO tune
+    r_fb = client.post(
+        "/api/datasets/api_demo/feedback",
+        json={
+            "style_name": "api_style",
+            "profile": "core13",
+            "model_version": ab["model_version"],
+            "photo_id": ab["photo_id"],
+            "photo_path": ab["photo_path"],
+            "feature_68d": ab["feature_68d"],
+            "candidate_a": ab["candidate_a"],
+            "candidate_b": ab["candidate_b"],
+            "candidate_b_label": ab["candidate_b_label"],
+            "winner": "b",
+        },
+    )
+    assert r_fb.status_code == 200
+    assert r_fb.json()["summary"]["total"] == 1
+
+    r_fb_get = client.get(
+        "/api/datasets/api_demo/feedback",
+        params={"style_name": "api_style", "profile": "core13"},
+    )
+    assert r_fb_get.status_code == 200
+    assert r_fb_get.json()["b_wins"] == 1
+
+    r_dpo = client.post(
+        "/api/datasets/api_demo/tune-dpo",
+        json={"style_name": "api_style", "profile": "core13", "steps": 15, "beta": 2.0, "device": "cpu"},
+    )
+    assert r_dpo.status_code == 200
+    assert r_dpo.json()["preference_rounds"] == 1
+    assert r_dpo.json()["export"]["size_bytes"] < 102400
+
 

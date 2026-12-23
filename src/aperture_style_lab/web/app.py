@@ -1,4 +1,4 @@
-"""FastAPI server for Step 1 dataset review and Step 2 golden verification & inverse fitting."""
+"""FastAPI server for Step 1 dataset review, Step 2 inverse fitting, and Step 3 training/ONNX/DPO."""
 
 from __future__ import annotations
 
@@ -16,9 +16,10 @@ from fastapi.responses import FileResponse, Response
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from ..config import DEFAULT_PROFILE, WORKSPACE_DIR, get_system_info
+from ..config import DEFAULT_PROFILE, EXPORTS_DIR, WORKSPACE_DIR, get_system_info
 from ..dataset.matcher import match_folders
 from ..dataset.store import DatasetStore, sanitize_dataset_name
+from ..features.extractor import extract_features_from_pil
 from ..io.image_loader import load_image_safe
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -50,6 +51,60 @@ class FitRequest(BaseModel):
     resolution: int = Field(384, ge=64, le=1024)
     prior_weight: float = Field(0.08, ge=0.0, le=2.0)
     reg_weight: float = Field(0.004, ge=0.0, le=0.5)
+    device: str = "auto"
+
+
+class TrainRequest(BaseModel):
+    style_name: str = Field(..., min_length=1, max_length=80)
+    profile: Literal["core13", "full40"] = DEFAULT_PROFILE
+    epochs: int = Field(180, ge=1, le=3000)
+    e2e_epochs: int = Field(30, ge=0, le=500)
+    hidden_dim: int = Field(64, ge=16, le=96)
+    prior_weight: float = Field(0.05, ge=0.0, le=2.0)
+    anchor_weight: float = Field(0.35, ge=0.0, le=5.0)
+    e2e_resolution: int = Field(160, ge=64, le=512)
+    run_golden: bool = False
+    device: str = "auto"
+
+
+class AbSampleRequest(BaseModel):
+    style_name: str = Field(..., min_length=1, max_length=80)
+    profile: Literal["core13", "full40"] = DEFAULT_PROFILE
+    photo_path: Optional[str] = None
+    seed: Optional[int] = None
+
+
+class AbRenderRequest(BaseModel):
+    photo_path: str = Field(..., min_length=1)
+    profile: Literal["core13", "full40"] = DEFAULT_PROFILE
+    sliders: dict[str, float]
+    max_side: int = Field(480, ge=64, le=1200)
+
+
+class FeedbackRequest(BaseModel):
+    style_name: str = Field(..., min_length=1, max_length=80)
+    profile: Literal["core13", "full40"] = DEFAULT_PROFILE
+    model_version: str = ""
+    photo_id: str
+    photo_path: str
+    feature_68d: list[float] = Field(..., min_length=68, max_length=68)
+    candidate_a: dict[str, float]
+    candidate_b: dict[str, float]
+    candidate_a_label: str = "model_current"
+    candidate_b_label: str = "explore_variant"
+    winner: Literal["a", "b", "tie", "skip"]
+    manual_sliders: Optional[dict[str, float]] = None
+    tags: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class TuneDpoRequest(BaseModel):
+    style_name: str = Field(..., min_length=1, max_length=80)
+    profile: Literal["core13", "full40"] = DEFAULT_PROFILE
+    steps: int = Field(60, ge=5, le=1000)
+    lr: float = Field(5e-4, gt=0.0, le=0.1)
+    beta: float = Field(2.0, gt=0.0, le=20.0)
+    sigma: float = Field(0.25, gt=0.01, le=2.0)
     device: str = "auto"
 
 
@@ -121,8 +176,95 @@ class FitJobManager:
                         st["error"] = str(exc)
                         st["finished_at"] = datetime.now(timezone.utc).isoformat()
 
-        thread = threading.Thread(target=_worker, daemon=True)
-        thread.start()
+        threading.Thread(target=_worker, daemon=True).start()
+        return dict(state)
+
+
+class TrainJobManager:
+    """Thread-safe tracker for background training + ONNX export jobs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def get(self, dataset_name: str, style_name: str, profile: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            job = self._jobs.get((dataset_name, style_name, profile))
+            return dict(job) if job is not None else None
+
+    def start(
+        self,
+        store: DatasetStore,
+        exports_dir: Path,
+        dataset_name: str,
+        style_name: str,
+        req: TrainRequest,
+    ) -> dict[str, Any]:
+        key = (dataset_name, style_name, req.profile)
+        with self._lock:
+            existing = self._jobs.get(key)
+            if existing and existing.get("status") == "running":
+                return dict(existing)
+            state: dict[str, Any] = {
+                "dataset_name": dataset_name,
+                "style_name": style_name,
+                "profile": req.profile,
+                "status": "running",
+                "stage": "init",
+                "current": 0,
+                "total": req.epochs,
+                "metric": None,
+                "error": None,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": None,
+            }
+            self._jobs[key] = state
+
+        def _worker() -> None:
+            from ..training.train import train_style_model
+
+            def _progress(stage: str, cur: int, tot: int, val: float) -> None:
+                with self._lock:
+                    st = self._jobs.get(key)
+                    if st is not None:
+                        st["stage"] = stage
+                        st["current"] = cur
+                        st["total"] = tot
+                        st["metric"] = round(float(val), 4)
+
+            try:
+                train_style_model(
+                    store,
+                    dataset_name,
+                    style_name,
+                    profile=req.profile,
+                    epochs=req.epochs,
+                    e2e_epochs=req.e2e_epochs,
+                    hidden_dim=req.hidden_dim,
+                    prior_weight=req.prior_weight,
+                    anchor_weight=req.anchor_weight,
+                    e2e_resolution=req.e2e_resolution,
+                    device=req.device,
+                    exports_dir=exports_dir,
+                    run_golden=req.run_golden,
+                    progress_cb=_progress,
+                )
+                with self._lock:
+                    st = self._jobs.get(key)
+                    if st is not None:
+                        st["status"] = "completed"
+                        st["stage"] = "exported"
+                        st["current"] = st["total"]
+                        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+            except Exception as exc:
+                with self._lock:
+                    st = self._jobs.get(key)
+                    if st is not None:
+                        st["status"] = "failed"
+                        st["error"] = str(exc)
+                        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+        threading.Thread(target=_worker, daemon=True).start()
         return dict(state)
 
 
@@ -134,17 +276,23 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
-def create_app(workspace_dir: Path | str | None = None) -> FastAPI:
-    """Create a FastAPI app bound to the given workspace directory."""
+def create_app(
+    workspace_dir: Path | str | None = None,
+    exports_dir: Path | str | None = None,
+) -> FastAPI:
+    """Create a FastAPI app bound to the given workspace and exports directories."""
     ws = Path(workspace_dir).resolve() if workspace_dir is not None else WORKSPACE_DIR.resolve()
+    exp_dir = Path(exports_dir).resolve() if exports_dir is not None else EXPORTS_DIR.resolve()
     datasets_dir = ws / "datasets"
     thumb_cache_dir = ws / ".thumb_cache"
     datasets_dir.mkdir(parents=True, exist_ok=True)
     thumb_cache_dir.mkdir(parents=True, exist_ok=True)
+    exp_dir.mkdir(parents=True, exist_ok=True)
 
     store = DatasetStore(base_dir=datasets_dir)
     fit_jobs = FitJobManager()
-    app = FastAPI(title="aperture-style-lab Studio", version="0.2.0")
+    train_jobs = TrainJobManager()
+    app = FastAPI(title="aperture-style-lab Studio", version="0.3.0")
 
     @app.get("/")
     def index() -> FileResponse:
@@ -357,6 +505,248 @@ def create_app(workspace_dir: Path | str | None = None) -> FastAPI:
             media_type="image/jpeg",
             headers={"Cache-Control": "public, max-age=86400"},
         )
+
+    # --- Step 3: Training, ONNX Export, A/B Evaluation & DPO Tuning ---
+
+    @app.get("/api/exports")
+    def list_exports() -> dict[str, Any]:
+        from ..training.export_onnx import list_exported_styles
+
+        return {"exports": list_exported_styles(exp_dir)}
+
+    @app.post("/api/datasets/{name}/train")
+    def start_train(name: str, req: TrainRequest) -> dict[str, Any]:
+        try:
+            import torch  # noqa: F401
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="PyTorch/ONNX 패키지가 설치되지 않았습니다. scripts/setup_win_rtx50.ps1을 실행해 주세요.",
+            ) from exc
+
+        try:
+            ds = store.load(name)
+            safe_style = sanitize_dataset_name(req.style_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        from ..renderer.inverse_fit import load_fits
+
+        try:
+            fits = load_fits(store, ds["name"], profile=req.profile)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Step 2 역추정 결과(fits_{req.profile}.json)가 없습니다. 먼저 Step 2 역추정을 실행해 주세요.",
+            ) from exc
+        if not fits.get("items"):
+            raise HTTPException(status_code=400, detail="역추정된 학습 샘플이 없습니다.")
+
+        job = train_jobs.start(store, exp_dir, ds["name"], safe_style, req)
+        return {"job": job}
+
+    @app.get("/api/datasets/{name}/train/status")
+    def get_train_status(
+        name: str,
+        style_name: str = Query(..., min_length=1),
+        profile: Literal["core13", "full40"] = Query(DEFAULT_PROFILE),
+    ) -> dict[str, Any]:
+        try:
+            safe_name = sanitize_dataset_name(name)
+            safe_style = sanitize_dataset_name(style_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        from ..training.train import train_report_path
+
+        job = train_jobs.get(safe_name, safe_style, profile)
+        report_data: Optional[dict[str, Any]] = None
+        rp = train_report_path(store, safe_name, safe_style)
+        if rp.is_file():
+            try:
+                cand = json.loads(rp.read_text(encoding="utf-8"))
+                if cand.get("profile") == profile:
+                    report_data = cand
+            except Exception:
+                report_data = None
+        return {"job": job, "report": report_data}
+
+    @app.post("/api/datasets/{name}/ab/sample")
+    def ab_sample(name: str, req: AbSampleRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(name)
+            safe_style = sanitize_dataset_name(req.style_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        from ..training.model import load_checkpoint
+        from ..training.preference import generate_ab_candidates
+        from ..training.train import model_checkpoint_path
+
+        ckpt = model_checkpoint_path(store, ds["name"], safe_style)
+        if not ckpt.is_file():
+            raise HTTPException(status_code=404, detail=f"학습된 체크포인트가 없습니다: {safe_style}")
+        model, meta = load_checkpoint(ckpt, device="cpu")
+        if model.profile != req.profile:
+            raise HTTPException(
+                status_code=400,
+                detail=f"체크포인트 프로필({model.profile})과 요청 프로필({req.profile})이 다릅니다.",
+            )
+
+        raw_root = Path(ds["raw_dir"]).resolve()
+        edited_root = Path(ds["edited_dir"]).resolve()
+        raw_files = ds.get("raw_files", [])
+        if not raw_files:
+            raise HTTPException(status_code=400, detail="데이터셋에 원본 사진이 없습니다.")
+
+        if req.photo_path:
+            chosen_path = Path(req.photo_path).resolve()
+            if not (_is_within(chosen_path, raw_root) or _is_within(chosen_path, edited_root)):
+                raise HTTPException(status_code=403, detail="Access denied: path outside dataset directories.")
+            photo_entry = next((r for r in raw_files if Path(r["path"]).resolve() == chosen_path), None)
+            photo_id = photo_entry["id"] if photo_entry else hashlib.sha1(str(chosen_path).encode("utf-8")).hexdigest()[:10]
+            photo_filename = chosen_path.name
+        else:
+            rng = np.random.default_rng(req.seed)
+            pick = raw_files[int(rng.integers(0, len(raw_files)))]
+            chosen_path = Path(pick["path"]).resolve()
+            photo_id = pick["id"]
+            photo_filename = pick["filename"]
+
+        res = load_image_safe(chosen_path, max_side=512, prefer_embedded_preview=True)
+        if not res.ok or res.image is None:
+            raise HTTPException(status_code=422, detail=res.warning or "Failed to load image for A/B sample.")
+
+        feat = extract_features_from_pil(res.image)
+        cand_a, cand_b, b_label = generate_ab_candidates(model, feat, seed=req.seed)
+        pref_rounds = int((meta.get("training_stats") or {}).get("preference_rounds", 0))
+        return {
+            "dataset_name": ds["name"],
+            "style_name": safe_style,
+            "profile": model.profile,
+            "model_version": f"{safe_style}:r{pref_rounds}",
+            "photo_id": photo_id,
+            "photo_path": str(chosen_path),
+            "photo_filename": photo_filename,
+            "feature_68d": [round(float(v), 6) for v in feat.tolist()],
+            "candidate_a": cand_a,
+            "candidate_b": cand_b,
+            "candidate_a_label": "model_current",
+            "candidate_b_label": b_label,
+        }
+
+    @app.post("/api/datasets/{name}/ab/render")
+    def ab_render(name: str, req: AbRenderRequest) -> Response:
+        try:
+            ds = store.load(name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        raw_root = Path(ds["raw_dir"]).resolve()
+        edited_root = Path(ds["edited_dir"]).resolve()
+        target = Path(req.photo_path).resolve()
+        if not (_is_within(target, raw_root) or _is_within(target, edited_root)):
+            raise HTTPException(status_code=403, detail="Access denied: path outside dataset directories.")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Image file not found: {target.name}")
+
+        import torch
+        from ..renderer.aperture_torch import ApertureTorchRenderer
+
+        res = load_image_safe(target, max_side=req.max_side, prefer_embedded_preview=True)
+        if not res.ok or res.image is None:
+            raise HTTPException(status_code=422, detail=res.warning or "Failed to load image.")
+
+        arr = np.asarray(res.image.convert("RGB"), dtype=np.float32) / 255.0
+        x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+        renderer = ApertureTorchRenderer(profile=req.profile)
+        with torch.no_grad():
+            out = renderer(x, req.sliders, exact_js=True, include_detail=True)
+        out_u8 = np.clip(
+            np.floor(out.squeeze(0).permute(1, 2, 0).numpy() * 255.0 + 0.5),
+            0,
+            255,
+        ).astype(np.uint8)
+        buf = io.BytesIO()
+        Image.fromarray(out_u8, mode="RGB").save(buf, format="JPEG", quality=88, optimize=True)
+        return Response(content=buf.getvalue(), media_type="image/jpeg")
+
+    @app.post("/api/datasets/{name}/feedback")
+    def post_feedback(name: str, req: FeedbackRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(name)
+            safe_style = sanitize_dataset_name(req.style_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        from ..training.preference import PreferenceFeedbackRecord, append_feedback, load_feedback, summarize_feedback
+
+        rec = PreferenceFeedbackRecord(
+            dataset_name=ds["name"],
+            style_name=safe_style,
+            profile=req.profile,
+            model_version=req.model_version,
+            photo_id=req.photo_id,
+            photo_path=req.photo_path,
+            feature_68d=req.feature_68d,
+            candidate_a=req.candidate_a,
+            candidate_b=req.candidate_b,
+            candidate_a_label=req.candidate_a_label,
+            candidate_b_label=req.candidate_b_label,
+            winner=req.winner,
+            manual_sliders=req.manual_sliders,
+            tags=req.tags,
+            notes=req.notes,
+        )
+        append_feedback(store, ds["name"], rec)
+        summary = summarize_feedback(load_feedback(store, ds["name"], style_name=safe_style, profile=req.profile))
+        return {"record_id": rec.id, "summary": summary}
+
+    @app.get("/api/datasets/{name}/feedback")
+    def get_feedback(
+        name: str,
+        style_name: Optional[str] = Query(None),
+        profile: Optional[Literal["core13", "full40"]] = Query(None),
+    ) -> dict[str, Any]:
+        try:
+            safe_name = sanitize_dataset_name(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        from ..training.preference import load_feedback, summarize_feedback
+
+        recs = load_feedback(store, safe_name, style_name=style_name, profile=profile)
+        return summarize_feedback(recs)
+
+    @app.post("/api/datasets/{name}/tune-dpo")
+    def post_tune_dpo(name: str, req: TuneDpoRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(name)
+            safe_style = sanitize_dataset_name(req.style_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        from ..training.preference import tune_model_with_preferences
+
+        try:
+            return tune_model_with_preferences(
+                store,
+                ds["name"],
+                safe_style,
+                profile=req.profile,
+                steps=req.steps,
+                lr=req.lr,
+                beta=req.beta,
+                sigma=req.sigma,
+                device=req.device,
+                exports_dir=exp_dir,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/thumb")
     def get_thumbnail(

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import uvicorn
 
-from .config import DEFAULT_PROFILE, get_system_info
+from .config import DEFAULT_PROFILE, EXPORTS_DIR, get_system_info
 from .dataset.matcher import match_folders
 from .dataset.store import DatasetStore
 
@@ -95,6 +95,69 @@ def _cmd_fit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_train(args: argparse.Namespace) -> int:
+    from .training.train import train_style_model
+
+    store = DatasetStore()
+
+    def _on_progress(stage: str, cur: int, total: int, val: float) -> None:
+        label = "Stage A val_mae" if stage == "stage_a" else "Stage B e2e_loss"
+        print(f"[{stage}] {cur}/{total}  {label}={val:.4f}", flush=True)
+
+    report = train_style_model(
+        store,
+        args.dataset,
+        args.style,
+        profile=args.profile,
+        epochs=args.epochs,
+        e2e_epochs=args.e2e_epochs,
+        prior_weight=args.prior_weight,
+        device=args.device,
+        exports_dir=Path(args.out_dir),
+        run_golden=args.run_golden,
+        progress_cb=_on_progress,
+    )
+    print(json.dumps({"metrics": report["metrics"], "export": report["export"]}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    from .io.manifest import TrainingStats
+    from .training.export_onnx import export_style_package
+    from .training.model import load_checkpoint
+
+    model, meta = load_checkpoint(Path(args.checkpoint), device="cpu")
+    stats = TrainingStats.model_validate(meta.get("training_stats", {})) if meta.get("training_stats") else None
+    info = export_style_package(
+        model,
+        args.style,
+        out_root=Path(args.out_dir),
+        training_stats=stats,
+        opset=17,
+        verify=True,
+    )
+    print(json.dumps({k: v for k, v in info.items() if k != "manifest"}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_tune_dpo(args: argparse.Namespace) -> int:
+    from .training.preference import tune_model_with_preferences
+
+    store = DatasetStore()
+    res = tune_model_with_preferences(
+        store,
+        args.dataset,
+        args.style,
+        profile=args.profile,
+        steps=args.steps,
+        beta=args.beta,
+        device=args.device,
+        exports_dir=Path(args.out_dir),
+    )
+    print(json.dumps({k: v for k, v in res.items() if k != "manifest"}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     url = f"http://{args.host}:{args.port}"
     if args.open:
@@ -137,6 +200,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_fit.add_argument("--reg-weight", type=float, default=0.004)
     p_fit.add_argument("--device", default="auto", help="auto | cuda | cpu")
     p_fit.set_defaults(func=_cmd_fit)
+
+    p_train = sub.add_parser("train", help="Train StylePredictorMLP (2-stage) and export <100KB ONNX + manifest")
+    p_train.add_argument("--dataset", required=True, help="Saved dataset name")
+    p_train.add_argument("--style", required=True, help="Output style package name")
+    p_train.add_argument("--profile", choices=("core13", "full40"), default=DEFAULT_PROFILE)
+    p_train.add_argument("--epochs", type=int, default=180)
+    p_train.add_argument("--e2e-epochs", type=int, default=30)
+    p_train.add_argument("--prior-weight", type=float, default=0.05)
+    p_train.add_argument("--device", default="auto", help="auto | cuda | cpu")
+    p_train.add_argument("--out-dir", default=str(EXPORTS_DIR))
+    p_train.add_argument("--run-golden", action="store_true", help="Embed live golden verification stats")
+    p_train.set_defaults(func=_cmd_train)
+
+    p_exp = sub.add_parser("export", help="Export a saved .pt checkpoint to ONNX + style_manifest.json")
+    p_exp.add_argument("--checkpoint", required=True, help="Path to model.pt checkpoint")
+    p_exp.add_argument("--style", required=True, help="Output style package name")
+    p_exp.add_argument("--out-dir", default=str(EXPORTS_DIR))
+    p_exp.set_defaults(func=_cmd_export)
+
+    p_dpo = sub.add_parser("tune-dpo", help="Fine-tune model via DPO on workspace feedback_logs.jsonl")
+    p_dpo.add_argument("--dataset", required=True, help="Saved dataset name")
+    p_dpo.add_argument("--style", required=True, help="Style package name")
+    p_dpo.add_argument("--profile", choices=("core13", "full40"), default=DEFAULT_PROFILE)
+    p_dpo.add_argument("--steps", type=int, default=60)
+    p_dpo.add_argument("--beta", type=float, default=2.0)
+    p_dpo.add_argument("--device", default="auto", help="auto | cuda | cpu")
+    p_dpo.add_argument("--out-dir", default=str(EXPORTS_DIR))
+    p_dpo.set_defaults(func=_cmd_tune_dpo)
 
     p_serve = sub.add_parser("serve", help="Run the local darkroom review studio web UI")
     p_serve.add_argument("--host", default="127.0.0.1")
