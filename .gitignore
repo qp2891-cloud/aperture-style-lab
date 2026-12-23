@@ -14,6 +14,8 @@ build/
 # Local working data & generated exports
 workspace/
 exports/
+.env
+.env.local
 
 # OS metadata
 .DS_Store

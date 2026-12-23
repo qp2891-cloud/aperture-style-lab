@@ -6,21 +6,24 @@ import hashlib
 import io
 import json
 import threading
+import uuid
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from ..config import DEFAULT_PROFILE, EXPORTS_DIR, WORKSPACE_DIR, get_system_info
+from ..config import DEFAULT_PROFILE, EXPORTS_DIR, PROJECT_ROOT, WORKSPACE_DIR, get_system_info
 from ..dataset.matcher import match_folders
 from ..dataset.store import DatasetStore, sanitize_dataset_name
 from ..features.extractor import extract_features_from_pil
 from ..io.image_loader import load_image_safe
+from .auth import PinAuthManager, client_ip_key, resolve_pin_config
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -142,6 +145,7 @@ class HdPolicyFeedbackRequest(BaseModel):
     candidate_a_label: str = "policy_current"
     candidate_b_label: str = "explore_variant"
     winner: Literal["a", "b", "tie", "skip"]
+    tags: list[str] = Field(default_factory=list)
     notes: str = ""
 
 
@@ -177,6 +181,81 @@ class HdPixelTrainRequest(BaseModel):
     width: Optional[int] = Field(None, ge=8, le=64)
     channels: Optional[int] = Field(None, ge=8, le=64)
     device: str = "auto"
+
+
+class PinLoginRequest(BaseModel):
+    pin: str = Field(..., min_length=1, max_length=16)
+
+
+class MobilePairRequest(BaseModel):
+    dataset_name: str = Field(..., min_length=1, max_length=80)
+    track: Literal["style", "hd_policy"] = "style"
+    model_name: str = Field(..., min_length=1, max_length=80)
+    profile: str = Field(..., min_length=1, max_length=32)
+    exclude_photo_ids: list[str] = Field(default_factory=list)
+    seed: Optional[int] = None
+
+
+class MobileVoteRequest(BaseModel):
+    dataset_name: str = Field(..., min_length=1, max_length=80)
+    track: Literal["style", "hd_policy"] = "style"
+    model_name: str = Field(..., min_length=1, max_length=80)
+    profile: str = Field(..., min_length=1, max_length=32)
+    model_version: str = ""
+    photo_id: str
+    photo_path: str
+    feature_vector: list[float]
+    candidate_a: dict[str, float]
+    candidate_b: dict[str, float]
+    candidate_a_label: str = "model_current"
+    candidate_b_label: str = "explore_variant"
+    winner: Literal["a", "b", "tie", "skip"]
+    tags: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class AutoDpoConfigRequest(BaseModel):
+    dataset_name: str = Field(..., min_length=1, max_length=80)
+    track: Literal["style", "hd_policy"] = "style"
+    model_name: str = Field(..., min_length=1, max_length=80)
+    profile: str = Field(..., min_length=1, max_length=32)
+    threshold: Optional[int] = Field(None, ge=1, le=500)
+    auto_enabled: Optional[bool] = None
+
+
+class AutoDpoTriggerRequest(BaseModel):
+    dataset_name: str = Field(..., min_length=1, max_length=80)
+    track: Literal["style", "hd_policy"] = "style"
+    model_name: str = Field(..., min_length=1, max_length=80)
+    profile: str = Field(..., min_length=1, max_length=32)
+    steps: Optional[int] = Field(None, ge=5, le=1000)
+    device: Optional[str] = None
+
+
+class _MobileRenderCache:
+    """Bounded thread-safe LRU store for short-lived mobile A/B render tokens."""
+
+    def __init__(self, max_entries: int = 256) -> None:
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._max_entries = max(16, int(max_entries))
+
+    def put(self, payload: dict[str, Any]) -> str:
+        token = uuid.uuid4().hex[:16]
+        with self._lock:
+            self._entries[token] = payload
+            self._entries.move_to_end(token)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+        return token
+
+    def get(self, token: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            entry = self._entries.get(token)
+            if entry is not None:
+                self._entries.move_to_end(token)
+                return dict(entry)
+            return None
 
 
 class FitJobManager:
@@ -518,6 +597,12 @@ def _is_within(path: Path, root: Path) -> bool:
 def create_app(
     workspace_dir: Path | str | None = None,
     exports_dir: Path | str | None = None,
+    *,
+    pin: Optional[str] = None,
+    pin_bypass_local: Optional[bool] = None,
+    auto_dpo_default_threshold: int = 25,
+    auto_dpo_device: str = "auto",
+    auto_dpo_steps: int = 50,
 ) -> FastAPI:
     """Create a FastAPI app bound to the given workspace and exports directories."""
     ws = Path(workspace_dir).resolve() if workspace_dir is not None else WORKSPACE_DIR.resolve()
@@ -533,7 +618,43 @@ def create_app(
     train_jobs = TrainJobManager()
     hd_policy_jobs = HdPolicyJobManager()
     hd_pixel_jobs = HdPixelJobManager()
-    app = FastAPI(title="aperture-style-lab Studio", version="0.4.0")
+    mobile_render_cache = _MobileRenderCache(max_entries=256)
+
+    from ..training.auto_dpo import AutoDpoManager
+
+    auto_dpo = AutoDpoManager(
+        store,
+        exp_dir,
+        default_threshold=auto_dpo_default_threshold,
+        default_steps=auto_dpo_steps,
+        default_device=auto_dpo_device,
+    )
+
+    if pin == "":
+        eff_pin: Optional[str] = None
+        eff_bypass = True if pin_bypass_local is None else bool(pin_bypass_local)
+    else:
+        eff_pin, eff_bypass = resolve_pin_config(
+            PROJECT_ROOT,
+            explicit_pin=pin,
+            explicit_bypass_local=pin_bypass_local,
+        )
+    auth_manager = PinAuthManager(pin=eff_pin, bypass_local=eff_bypass)
+
+    app = FastAPI(title="aperture-style-lab Studio", version="0.5.0")
+    app.state.auth_manager = auth_manager
+    app.state.auto_dpo = auto_dpo
+
+    @app.middleware("http")
+    async def pin_auth_middleware(request: Request, call_next: Any) -> Any:
+        path = request.url.path
+        if path.startswith("/api/") and not path.startswith("/api/auth/"):
+            if not auth_manager.is_authenticated(request):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "PIN authentication required", "auth_required": True},
+                )
+        return await call_next(request)
 
     @app.get("/")
     def index() -> FileResponse:
@@ -541,6 +662,43 @@ def create_app(
         if not html_path.is_file():
             raise HTTPException(status_code=500, detail="UI static file missing.")
         return FileResponse(html_path, media_type="text/html; charset=utf-8")
+
+    @app.get("/mobile")
+    def mobile_index() -> FileResponse:
+        html_path = STATIC_DIR / "mobile.html"
+        if not html_path.is_file():
+            raise HTTPException(status_code=500, detail="Mobile UI static file missing.")
+        return FileResponse(html_path, media_type="text/html; charset=utf-8")
+
+    @app.get("/api/auth/status")
+    def get_auth_status(request: Request) -> dict[str, Any]:
+        return auth_manager.auth_status(request)
+
+    @app.post("/api/auth/login")
+    def post_auth_login(req: PinLoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        if not auth_manager.enabled:
+            return {"ok": True, **auth_manager.auth_status(request), "authenticated": True}
+        ip = client_ip_key(request)
+        if not auth_manager.check_rate_limit(ip):
+            raise HTTPException(status_code=429, detail="너무 많은 PIN 시도입니다. 1분 후 다시 시도해 주세요.")
+        if not auth_manager.verify_pin(req.pin):
+            auth_manager.record_failure(ip)
+            raise HTTPException(status_code=401, detail="PIN이 일치하지 않습니다.")
+        auth_manager.clear_failures(ip)
+        auth_manager.set_session_cookie(request, response)
+        return {
+            "ok": True,
+            "pin_enabled": True,
+            "pin_length": auth_manager.pin_length,
+            "local_bypass": False,
+            "required": False,
+            "authenticated": True,
+        }
+
+    @app.post("/api/auth/logout")
+    def post_auth_logout(response: Response) -> dict[str, Any]:
+        auth_manager.clear_session_cookie(response)
+        return {"ok": True}
 
     @app.get("/api/system/info")
     def system_info() -> dict[str, Any]:
@@ -943,7 +1101,10 @@ def create_app(
         )
         append_feedback(store, ds["name"], rec)
         summary = summarize_feedback(load_feedback(store, ds["name"], style_name=safe_style, profile=req.profile))
-        return {"record_id": rec.id, "summary": summary}
+        auto_status = auto_dpo.on_vote_recorded(
+            ds["name"], "style", safe_style, req.profile, winner=req.winner
+        )
+        return {"record_id": rec.id, "summary": summary, "auto_dpo": auto_status}
 
     @app.get("/api/datasets/{name}/feedback")
     def get_feedback(
@@ -1154,11 +1315,15 @@ def create_app(
             candidate_a_label=req.candidate_a_label,
             candidate_b_label=req.candidate_b_label,
             winner=req.winner,
+            tags=req.tags,
             notes=req.notes,
         )
         append_hd_feedback(store, ds["name"], rec)
         recs = load_hd_feedback(store, ds["name"], policy_name=safe_pol, profile=req.profile)
-        return {"record_id": rec.id, "summary": summarize_hd_feedback(recs)}
+        auto_status = auto_dpo.on_vote_recorded(
+            ds["name"], "hd_policy", safe_pol, req.profile, winner=req.winner
+        )
+        return {"record_id": rec.id, "summary": summarize_hd_feedback(recs), "auto_dpo": auto_status}
 
     @app.get("/api/datasets/{name}/hd/policy/feedback")
     def get_hd_feedback(
@@ -1361,6 +1526,410 @@ def create_app(
             media_type="image/jpeg",
             headers={"Cache-Control": "public, max-age=86400"},
         )
+
+    # --- Mobile One-Hand RLHF / Auto-DPO Endpoints ---
+
+    def _discover_mobile_models() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        style_models: list[dict[str, Any]] = []
+        hd_models: list[dict[str, Any]] = []
+        for ds_info in store.list_datasets():
+            ds_name = ds_info["name"]
+            ds_dir = store._dataset_path(ds_name).parent
+
+            models_dir = ds_dir / "models"
+            if models_dir.is_dir():
+                for child in sorted(models_dir.iterdir()):
+                    ckpt = child / "model.pt"
+                    if not ckpt.is_file():
+                        continue
+                    profile = DEFAULT_PROFILE
+                    rp = child / "train_report.json"
+                    if rp.is_file():
+                        try:
+                            rep = json.loads(rp.read_text(encoding="utf-8"))
+                            profile = str(rep.get("profile") or DEFAULT_PROFILE)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            from ..training.model import load_checkpoint
+
+                            mdl, _ = load_checkpoint(ckpt, device="cpu")
+                            profile = mdl.profile
+                        except Exception:
+                            pass
+                    st = auto_dpo.get_status(ds_name, "style", child.name, profile)
+                    style_models.append(
+                        {
+                            "dataset_name": ds_name,
+                            "track": "style",
+                            "name": child.name,
+                            "profile": profile,
+                            "version": st["version"],
+                            "version_label": st["version_label"],
+                            "auto_dpo": st,
+                        }
+                    )
+
+            hd_dir = ds_dir / "hd_policy"
+            if hd_dir.is_dir():
+                for child in sorted(hd_dir.iterdir()):
+                    ckpt = child / "hd_policy.pt"
+                    if not ckpt.is_file():
+                        continue
+                    profile = "hd_core9"
+                    rp = child / "hd_policy_report.json"
+                    if rp.is_file():
+                        try:
+                            rep = json.loads(rp.read_text(encoding="utf-8"))
+                            profile = str(rep.get("profile") or "hd_core9")
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            from ..hd.policy_model import load_hd_policy_checkpoint
+
+                            mdl, _ = load_hd_policy_checkpoint(ckpt, device="cpu")
+                            profile = mdl.profile
+                        except Exception:
+                            pass
+                    st = auto_dpo.get_status(ds_name, "hd_policy", child.name, profile)
+                    hd_models.append(
+                        {
+                            "dataset_name": ds_name,
+                            "track": "hd_policy",
+                            "name": child.name,
+                            "profile": profile,
+                            "version": st["version"],
+                            "version_label": st["version_label"],
+                            "auto_dpo": st,
+                        }
+                    )
+
+        return style_models, hd_models
+
+    @app.get("/api/mobile/context")
+    def mobile_context() -> dict[str, Any]:
+        datasets = store.list_datasets()
+        style_models, hd_models = _discover_mobile_models()
+        return {
+            "datasets": datasets,
+            "style_models": style_models,
+            "hd_models": hd_models,
+            "defaults": {
+                "style": style_models[0] if style_models else None,
+                "hd_policy": hd_models[0] if hd_models else None,
+            },
+        }
+
+    @app.post("/api/mobile/pair")
+    def mobile_pair(req: MobilePairRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(req.dataset_name)
+            safe_model = sanitize_dataset_name(req.model_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        exclude_set = set(req.exclude_photo_ids or [])
+        rng = np.random.default_rng(req.seed)
+
+        if req.track == "style":
+            from ..training.model import load_checkpoint
+            from ..training.preference import generate_ab_candidates
+            from ..training.train import model_checkpoint_path
+
+            ckpt = model_checkpoint_path(store, ds["name"], safe_model)
+            if not ckpt.is_file():
+                raise HTTPException(status_code=404, detail=f"학습된 스타일 체크포인트가 없습니다: {safe_model}")
+            model, meta = load_checkpoint(ckpt, device="cpu")
+            if model.profile != req.profile:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"체크포인트 프로필({model.profile}) != 요청({req.profile})",
+                )
+            raw_files = [r for r in ds.get("raw_files", []) if Path(r["path"]).is_file()]
+            if not raw_files:
+                raise HTTPException(status_code=400, detail="데이터셋에 원본 사진이 없습니다.")
+            unseen = [r for r in raw_files if r["id"] not in exclude_set]
+            pool = unseen if unseen else raw_files
+            pick = pool[int(rng.integers(0, len(pool)))]
+            chosen_path = Path(pick["path"]).resolve()
+            photo_id = str(pick["id"])
+            photo_filename = str(pick["filename"])
+
+            res = load_image_safe(chosen_path, max_side=512, prefer_embedded_preview=True)
+            if not res.ok or res.image is None:
+                raise HTTPException(status_code=422, detail=res.warning or "Failed to load image.")
+
+            feat = extract_features_from_pil(res.image)
+            cand_a, cand_b, b_label = generate_ab_candidates(model, feat, seed=req.seed)
+            rounds = int((meta.get("training_stats") or {}).get("preference_rounds", 0))
+            a_label = "model_current"
+            feature_vec = [round(float(v), 6) for v in feat.tolist()]
+        else:
+            from ..hd.features import extract_hd_features_from_pil
+            from ..hd.policy_model import load_hd_policy_checkpoint
+            from ..hd.policy_train import generate_hd_ab_candidates, hd_policy_checkpoint_path
+
+            ckpt = hd_policy_checkpoint_path(store, ds["name"], safe_model)
+            if not ckpt.is_file():
+                raise HTTPException(status_code=404, detail=f"학습된 HD 정책 체크포인트가 없습니다: {safe_model}")
+            model, meta = load_hd_policy_checkpoint(ckpt, device="cpu")
+            if model.profile != req.profile:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"체크포인트 프로필({model.profile}) != 요청({req.profile})",
+                )
+            pool_paths = [
+                Path((it.get("edited") or {}).get("path") or it.get("edited_path", "")).resolve()
+                for it in ds.get("items", [])
+                if it.get("review_status") != "rejected"
+            ]
+            pool_paths = [p for p in pool_paths if p.is_file()]
+            if not pool_paths:
+                pool_paths = [Path(r["path"]).resolve() for r in ds.get("raw_files", []) if Path(r["path"]).is_file()]
+            if not pool_paths:
+                raise HTTPException(status_code=400, detail="데이터셋에 사진이 없습니다.")
+            entries = [(hashlib.sha1(str(p).encode("utf-8")).hexdigest()[:10], p) for p in pool_paths]
+            unseen = [e for e in entries if e[0] not in exclude_set]
+            pool_e = unseen if unseen else entries
+            photo_id, chosen_path = pool_e[int(rng.integers(0, len(pool_e)))]
+            photo_filename = chosen_path.name
+
+            res = load_image_safe(chosen_path, max_side=768, prefer_embedded_preview=True)
+            if not res.ok or res.image is None:
+                raise HTTPException(status_code=422, detail=res.warning or "Failed to load image.")
+
+            feat = extract_hd_features_from_pil(res.image)
+            cand_a, cand_b, b_label = generate_hd_ab_candidates(model, feat, seed=req.seed)
+            rounds = int((meta.get("training_stats") or {}).get("preference_rounds", 0))
+            a_label = "policy_current"
+            feature_vec = [round(float(v), 6) for v in feat.tolist()]
+
+        render_id = mobile_render_cache.put(
+            {
+                "dataset_name": ds["name"],
+                "track": req.track,
+                "profile": req.profile,
+                "photo_path": str(chosen_path),
+                "candidate_a": cand_a,
+                "candidate_b": cand_b,
+            }
+        )
+        auto_status = auto_dpo.get_status(ds["name"], req.track, safe_model, req.profile)
+        return {
+            "render_id": render_id,
+            "dataset_name": ds["name"],
+            "track": req.track,
+            "model_name": safe_model,
+            "profile": req.profile,
+            "model_version": f"{safe_model}:v{auto_status['version']}:r{rounds}",
+            "photo_id": photo_id,
+            "photo_path": str(chosen_path),
+            "photo_filename": photo_filename,
+            "feature_vector": feature_vec,
+            "candidate_a": cand_a,
+            "candidate_b": cand_b,
+            "candidate_a_label": a_label,
+            "candidate_b_label": b_label,
+            "orig_url": f"/api/mobile/render/{render_id}?variant=orig&max_side=720",
+            "a_url": f"/api/mobile/render/{render_id}?variant=a&max_side=720",
+            "b_url": f"/api/mobile/render/{render_id}?variant=b&max_side=720",
+            "orig_zoom_url": f"/api/mobile/render/{render_id}?variant=orig&max_side=1200",
+            "a_zoom_url": f"/api/mobile/render/{render_id}?variant=a&max_side=1200",
+            "b_zoom_url": f"/api/mobile/render/{render_id}?variant=b&max_side=1200",
+            "auto_dpo": auto_status,
+        }
+
+    @app.get("/api/mobile/render/{render_id}")
+    def mobile_render(
+        render_id: str,
+        variant: Literal["orig", "a", "b"] = Query("a"),
+        max_side: int = Query(720, ge=128, le=1600),
+    ) -> Response:
+        entry = mobile_render_cache.get(render_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Render token expired or not found.")
+
+        try:
+            ds = store.load(entry["dataset_name"])
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        raw_root = Path(ds["raw_dir"]).resolve()
+        edited_root = Path(ds["edited_dir"]).resolve()
+        target = Path(entry["photo_path"]).resolve()
+        if not (_is_within(target, raw_root) or _is_within(target, edited_root)):
+            raise HTTPException(status_code=403, detail="Access denied: path outside dataset directories.")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Image not found.")
+
+        st = target.stat()
+        track = entry["track"]
+        profile = entry["profile"]
+        if variant == "orig":
+            raw_key = f"mob|orig|{target}|{st.st_mtime_ns}|{st.st_size}|{max_side}"
+        else:
+            params = entry["candidate_a"] if variant == "a" else entry["candidate_b"]
+            p_hash = hashlib.sha1(json.dumps(params, sort_keys=True).encode("utf-8")).hexdigest()[:14]
+            raw_key = f"mob|{track}|{profile}|{target}|{st.st_mtime_ns}|{st.st_size}|{max_side}|{p_hash}"
+
+        cache_file = thumb_cache_dir / f"{hashlib.sha1(raw_key.encode('utf-8')).hexdigest()}.jpg"
+        if not cache_file.is_file():
+            res = load_image_safe(target, max_side=max_side, prefer_embedded_preview=True)
+            if not res.ok or res.image is None:
+                raise HTTPException(status_code=422, detail=res.warning or "Failed to load image.")
+
+            rgb_pil = res.image.convert("RGB")
+            if variant == "orig":
+                out_img = rgb_pil
+            elif track == "style":
+                import torch
+                from ..renderer.aperture_torch import ApertureTorchRenderer
+
+                params = entry["candidate_a"] if variant == "a" else entry["candidate_b"]
+                arr = np.asarray(rgb_pil, dtype=np.float32) / 255.0
+                x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+                renderer = ApertureTorchRenderer(profile=profile)
+                with torch.no_grad():
+                    out = renderer(x, params, exact_js=True, include_detail=True)
+                out_u8 = np.clip(
+                    np.floor(out.squeeze(0).permute(1, 2, 0).numpy() * 255.0 + 0.5),
+                    0,
+                    255,
+                ).astype(np.uint8)
+                out_img = Image.fromarray(out_u8, mode="RGB")
+            else:
+                from ..hd.policy_train import render_hd_policy_preview_u8
+
+                params = entry["candidate_a"] if variant == "a" else entry["candidate_b"]
+                rgb_u8 = np.asarray(rgb_pil, dtype=np.uint8)
+                out_u8 = render_hd_policy_preview_u8(rgb_u8, params)
+                out_img = Image.fromarray(out_u8, mode="RGB")
+
+            buf = io.BytesIO()
+            out_img.save(buf, format="JPEG", quality=88, optimize=True)
+            tmp_file = cache_file.with_suffix(".jpg.tmp")
+            tmp_file.write_bytes(buf.getvalue())
+            tmp_file.replace(cache_file)
+
+        return Response(
+            content=cache_file.read_bytes(),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+
+    @app.post("/api/mobile/vote")
+    def mobile_vote(req: MobileVoteRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(req.dataset_name)
+            safe_model = sanitize_dataset_name(req.model_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        if req.track == "style":
+            if len(req.feature_vector) != 68:
+                raise HTTPException(status_code=422, detail="Style vote requires a 68D feature_vector.")
+            from ..training.preference import (
+                PreferenceFeedbackRecord,
+                append_feedback,
+                load_feedback,
+                summarize_feedback,
+            )
+
+            rec = PreferenceFeedbackRecord(
+                dataset_name=ds["name"],
+                style_name=safe_model,
+                profile=req.profile,  # type: ignore[arg-type]
+                model_version=req.model_version,
+                photo_id=req.photo_id,
+                photo_path=req.photo_path,
+                feature_68d=req.feature_vector,
+                candidate_a=req.candidate_a,
+                candidate_b=req.candidate_b,
+                candidate_a_label=req.candidate_a_label,
+                candidate_b_label=req.candidate_b_label,
+                winner=req.winner,
+                tags=req.tags,
+                notes=req.notes,
+            )
+            append_feedback(store, ds["name"], rec)
+            summary = summarize_feedback(load_feedback(store, ds["name"], style_name=safe_model, profile=req.profile))
+        else:
+            if len(req.feature_vector) != 36:
+                raise HTTPException(status_code=422, detail="HD policy vote requires a 36D feature_vector.")
+            from ..hd.policy_train import (
+                HdPreferenceFeedbackRecord,
+                append_hd_feedback,
+                load_hd_feedback,
+                summarize_hd_feedback,
+            )
+
+            rec = HdPreferenceFeedbackRecord(
+                dataset_name=ds["name"],
+                policy_name=safe_model,
+                profile=req.profile,  # type: ignore[arg-type]
+                model_version=req.model_version,
+                photo_id=req.photo_id,
+                photo_path=req.photo_path,
+                feature_36d=req.feature_vector,
+                candidate_a=req.candidate_a,
+                candidate_b=req.candidate_b,
+                candidate_a_label=req.candidate_a_label,
+                candidate_b_label=req.candidate_b_label,
+                winner=req.winner,
+                tags=req.tags,
+                notes=req.notes,
+            )
+            append_hd_feedback(store, ds["name"], rec)
+            summary = summarize_hd_feedback(
+                load_hd_feedback(store, ds["name"], policy_name=safe_model, profile=req.profile)
+            )
+
+        auto_status = auto_dpo.on_vote_recorded(
+            ds["name"], req.track, safe_model, req.profile, winner=req.winner
+        )
+        return {"record_id": rec.id, "summary": summary, "auto_dpo": auto_status}
+
+    @app.get("/api/mobile/auto-dpo/status")
+    def mobile_auto_dpo_status(
+        dataset_name: str = Query(..., min_length=1),
+        track: Literal["style", "hd_policy"] = Query("style"),
+        model_name: str = Query(..., min_length=1),
+        profile: str = Query(..., min_length=1),
+    ) -> dict[str, Any]:
+        try:
+            return auto_dpo.get_status(dataset_name, track, model_name, profile)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mobile/auto-dpo/config")
+    def mobile_auto_dpo_config(req: AutoDpoConfigRequest) -> dict[str, Any]:
+        try:
+            return auto_dpo.update_config(
+                req.dataset_name,
+                req.track,
+                req.model_name,
+                req.profile,
+                threshold=req.threshold,
+                auto_enabled=req.auto_enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mobile/auto-dpo/trigger")
+    def mobile_auto_dpo_trigger(req: AutoDpoTriggerRequest) -> dict[str, Any]:
+        try:
+            return auto_dpo.trigger_now(
+                req.dataset_name,
+                req.track,
+                req.model_name,
+                req.profile,
+                steps=req.steps,
+                device=req.device,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app
 

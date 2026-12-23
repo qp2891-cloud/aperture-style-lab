@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 import webbrowser
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import uvicorn
 
-from .config import DEFAULT_PROFILE, EXPORTS_DIR, get_system_info
+from .config import DEFAULT_PROFILE, EXPORTS_DIR, PROJECT_ROOT, get_system_info
 from .dataset.matcher import match_folders
 from .dataset.store import DatasetStore
 
@@ -273,11 +274,65 @@ def _cmd_verify_hd(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    url = f"http://{args.host}:{args.port}"
+    from .web.auth import resolve_pin_config, validate_pin_format
+    from .web.qr_terminal import format_mobile_startup_banner
+
+    explicit_pin = getattr(args, "pin", None)
+    require_local = bool(getattr(args, "pin_require_local", False))
+    show_qr = bool(getattr(args, "qr", False)) or args.host in ("0.0.0.0", "::")
+
+    if explicit_pin is not None and explicit_pin != "":
+        try:
+            clean_pin = validate_pin_format(explicit_pin)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
+        os.environ["APERTURE_MOBILE_PIN"] = clean_pin
+
+    if require_local:
+        os.environ["APERTURE_PIN_BYPASS_LOCAL"] = "0"
+
+    eff_pin, _ = resolve_pin_config(
+        PROJECT_ROOT,
+        explicit_pin=explicit_pin,
+        explicit_bypass_local=(False if require_local else None),
+    )
+    if eff_pin:
+        try:
+            validate_pin_format(eff_pin)
+        except ValueError as exc:
+            print(f"[ERROR] Invalid PIN in .env / environment: {exc}", file=sys.stderr)
+            return 2
+
+    open_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    url = f"http://{open_host}:{args.port}"
     if args.open:
         threading.Timer(0.9, lambda: webbrowser.open(url)).start()
-    print(f"Starting aperture-style-lab studio on {url}")
-    uvicorn.run("aperture_style_lab.web.app:app", host=args.host, port=args.port, reload=args.reload)
+
+    if show_qr:
+        try:
+            if hasattr(sys.stdout, "reconfigure"):
+                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        print(
+            format_mobile_startup_banner(
+                host=args.host,
+                port=args.port,
+                pin_enabled=bool(eff_pin),
+            ),
+            flush=True,
+        )
+    else:
+        print(f"Starting aperture-style-lab studio on {url}", flush=True)
+
+    uvicorn.run(
+        "aperture_style_lab.web.app:create_app",
+        factory=True,
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+    )
     return 0
 
 
@@ -394,6 +449,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--open", action="store_true", help="Open browser automatically")
     p_serve.add_argument("--reload", action="store_true")
+    p_serve.add_argument("--pin", default=None, help="Optional 4-6 digit PIN lock for LAN/external access")
+    p_serve.add_argument("--qr", action="store_true", help="Print LAN mobile URL and scannable terminal QR code")
+    p_serve.add_argument(
+        "--pin-require-local",
+        action="store_true",
+        help="Also enforce PIN on localhost (127.0.0.1); by default localhost skips PIN",
+    )
     p_serve.set_defaults(func=_cmd_serve)
 
     return parser

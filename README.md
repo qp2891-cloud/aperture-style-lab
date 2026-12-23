@@ -11,6 +11,7 @@
 - [x] **Step 1. 자동 데이터셋 구축 & 로컬 검수 UI**: 다중 포맷 안전 로더(JPG/PNG/WebP + HEIC/RAW 폴백), 3단계 색감-불변 1:1 매칭 엔진, `reference_only` 자동 분류, FastAPI 다크룸 검수 UI
 - [x] **Step 2. 미분 가능 톤 렌더러 & 슬라이더 역추정(Inverse Fitting)**: `contracts/reference_tone_renderer.js`, `aperture_torch.py` (`core13`/`full40`, 이중 `softProtectHighlights`, HSL/Curve, clarity/sharp/vig), 통합 `golden_verify.py` (68D 피처 + 골든 3장 렌더러 오차 검증), GPU/CPU 역추정 및 `reference_only` Style Prior 정규화, UI Step 2 탭
 - [x] **Step 3. 스타일 예측 모델 학습, `<100KB` ONNX 내보내기 & 선호도 튜닝(DPO/RLHF)**: Residual MLP (`68→64→64→D`, 표준화·바운드 내장), 2단계 학습(Stage A 회귀 + Stage B 미분가능 렌더러 E2E), Opset 17 FP32 단일 파일 ONNX + `style_manifest.json`, `feedback_logs.jsonl` 스키마 & A/B 비교 UI 훅 + 연속형 DPO 미세조정
+- [x] **모바일 전용 원핸드 강화학습 투표 (`/mobile`) & 자동 DPO 업그레이드**: `390×844` 원핸드 A/B 분할·전체화면 전환·1:1 확대·원본 길게 비교·백그라운드 프리로드, N건(기본 25건) 누적 시 자동 DPO 검증·승격/롤백, LAN QR 런처(`scripts/run_mobile_studio.bat`) & 4~6자리 PIN 잠금(`HttpOnly` 세션 쿠키)
 
 ## 최종 산출물 플러그인 패키지
 
@@ -30,7 +31,33 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_win_rtx50.ps1
 
 # 2. 로컬 다크룸 스튜디오 실행 (http://127.0.0.1:8765)
 scripts\run_studio.bat
+
+# 3. 스마트폰 원핸드 A/B 강화학습 서버 실행 (LAN QR코드 출력, 선택적 PIN 지정 가능)
+scripts\run_mobile_studio.bat 2468
 ```
+
+## 스마트폰 접속 가이드 (`/mobile` 원핸드 A/B + 자동 DPO)
+
+스마트폰으로 틈틈이 A/B 비교 투표만 하면, 설정한 건수(기본 `25`건, 모바일 상단 게이지 `⚙`에서 변경 가능)가 쌓일 때마다 집 PC(RTX 5070 Ti)가 백그라운드에서 **DPO 미세조정 → 검증 비교 → 개선 시 자동 승격(`v1 → v2` + ONNX 자동 갱신) / 악화 시 자동 롤백**을 수행합니다.
+
+### 1) 집 Wi-Fi (LAN) 접속 + PIN 보호
+1. 프로젝트 루트에 `.env` 파일로 PIN 설정(또는 실행 시 `--pin` 인자 전달):
+   ```env
+   APERTURE_MOBILE_PIN=2468
+   ```
+   *(기본값: 집 PC 로컬 `127.0.0.1`은 PIN 생략, 폰/외부 접속은 4~6자리 PIN + `HttpOnly` 세션 쿠키 필수)*
+2. `scripts\run_mobile_studio.bat` 실행 (Windows 방화벽 최초 팝업 시 **개인 네트워크 허용** 클릭)
+3. 콘솔에 출력된 **터미널 QR코드**를 스마트폰 카메라로 찍어 `http://<집PC_LAN_IP>:8765/mobile` 바로 열기
+
+### 2) 외부(5G) 접속 — Tailscale (3줄 가이드 · 가장 안전, 포트포워딩 불필요)
+1. 집 PC와 스마트폰에 각각 [Tailscale](https://tailscale.com) 설치 후 같은 계정으로 로그인합니다.
+2. 집 PC에서 `scripts\run_mobile_studio.bat 2468` (또는 `.env` PIN 설정)으로 서버를 실행합니다.
+3. 스마트폰 브라우저에서 `http://<집PC의_Tailscale_IP>:8765/mobile` 접속 후 PIN으로 잠금 해제합니다.
+
+### 3) 외부(5G) 접속 — Cloudflare Tunnel (3줄 가이드 · 앱 설치 없이 HTTPS URL)
+1. 집 PC에 `winget install Cloudflare.cloudflared` 설치 후 `.env`에 `APERTURE_MOBILE_PIN=2468`을 반드시 설정합니다.
+2. 집 PC에서 `scripts\run_mobile_studio.bat`을 띄운 뒤, 새 터미널에서 `cloudflared tunnel --url http://127.0.0.1:8765`를 실행합니다.
+3. 출력된 `https://<random>.trycloudflare.com/mobile` 주소를 폰에서 열고 PIN을 입력합니다. *(터널 프록시 요청은 `CF-Connecting-IP`로 감지되어 PIN이 강제 적용됩니다.)*
 
 ## CLI 사용법
 

@@ -1,0 +1,1860 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#0c0e12" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23e8a838'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' dominant-baseline='central' font-family='sans-serif' font-weight='900' font-size='26' fill='%23111'%3EAW%3C/text%3E%3C/svg%3E" />
+<title>Aperture Mobile RLHF · A/B 강화학습</title>
+<style>
+  :root {
+    --bg: #0c0e12;
+    --panel: #14171d;
+    --panel-2: #1c212b;
+    --border: #262d39;
+    --border-hi: #3b4557;
+    --text: #eef2f7;
+    --muted: #8d97a9;
+    --accent: #e8a838;
+    --accent-dim: rgba(232, 168, 56, 0.16);
+    --green: #38c172;
+    --green-dim: rgba(56, 193, 114, 0.18);
+    --blue: #4da3ff;
+    --blue-dim: rgba(77, 163, 255, 0.18);
+    --red: #f06565;
+    --red-dim: rgba(240, 101, 101, 0.16);
+    --font: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Segoe UI", sans-serif;
+    --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 14px;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    touch-action: manipulation;
+  }
+
+  button {
+    font-family: inherit;
+    color: inherit;
+    border: none;
+    background: none;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .app-shell {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    max-width: 520px;
+    height: 100%;
+    margin: 0 auto;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    background: var(--bg);
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* --- Top Bar --- */
+  .top-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 8px 10px 6px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .track-seg {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .track-btn {
+    padding: 6px 10px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--muted);
+    transition: background 0.15s, color 0.15s;
+    white-space: nowrap;
+  }
+  .track-btn.active[data-track="style"] {
+    background: var(--accent-dim);
+    color: var(--accent);
+    box-shadow: inset 0 0 0 1px rgba(232, 168, 56, 0.45);
+  }
+  .track-btn.active[data-track="hd_policy"] {
+    background: var(--blue-dim);
+    color: var(--blue);
+    box-shadow: inset 0 0 0 1px rgba(77, 163, 255, 0.45);
+  }
+
+  .top-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .ver-pill {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 800;
+    padding: 5px 8px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border-hi);
+    color: var(--accent);
+    letter-spacing: -0.02em;
+    flex-shrink: 0;
+    transition: transform 0.2s, border-color 0.2s, color 0.2s;
+  }
+  .ver-pill.upgraded {
+    border-color: var(--green);
+    color: var(--green);
+    background: var(--green-dim);
+    transform: scale(1.06);
+  }
+
+  .gauge-btn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 9px;
+    border-radius: 9px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .gauge-btn:active {
+    background: #252c39;
+  }
+  .gauge-text {
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .gauge-mini-bar {
+    width: 34px;
+    height: 6px;
+    border-radius: 99px;
+    background: var(--bg);
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  .gauge-mini-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--accent), var(--green));
+    transition: width 0.22s ease;
+  }
+  .gear-ico {
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1;
+  }
+
+  /* --- Live Auto-DPO Status Strip --- */
+  .status-strip {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 12px;
+    font-size: 11.5px;
+    background: #101319;
+    border-bottom: 1px solid var(--border);
+    min-height: 28px;
+  }
+  .status-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .status-strip.state-running {
+    background: rgba(232, 168, 56, 0.12);
+    border-bottom-color: rgba(232, 168, 56, 0.4);
+  }
+  .status-strip.state-running .status-dot {
+    background: var(--accent);
+    animation: pulse 1s infinite;
+  }
+  .status-strip.state-running .status-msg {
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .status-strip.state-upgraded {
+    background: rgba(56, 193, 114, 0.14);
+    border-bottom-color: rgba(56, 193, 114, 0.45);
+  }
+  .status-strip.state-upgraded .status-dot {
+    background: var(--green);
+  }
+  .status-strip.state-upgraded .status-msg {
+    color: var(--green);
+    font-weight: 700;
+  }
+  .status-strip.state-rolled_back {
+    background: rgba(77, 163, 255, 0.12);
+    border-bottom-color: rgba(77, 163, 255, 0.35);
+  }
+  .status-strip.state-rolled_back .status-dot {
+    background: var(--blue);
+  }
+  .status-strip.state-rolled_back .status-msg {
+    color: var(--blue);
+    font-weight: 700;
+  }
+  .status-strip.state-failed .status-dot {
+    background: var(--red);
+  }
+  .status-strip.state-failed .status-msg {
+    color: var(--red);
+  }
+  .status-msg {
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .preload-tag {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.75); }
+  }
+
+  /* --- Stage Controls Row --- */
+  .stage-toolbar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 10px;
+    background: var(--bg);
+  }
+  .tool-pill {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 7px 8px;
+    border-radius: 9px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .tool-pill.active {
+    background: var(--accent-dim);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .tool-pill.holding {
+    background: var(--blue-dim);
+    border-color: var(--blue);
+    color: var(--blue);
+  }
+
+  /* --- Main Comparison Stage --- */
+  .stage-wrap {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    padding: 0 8px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow: hidden;
+  }
+
+  .stage-wrap[data-view="split"] .slot-a,
+  .stage-wrap[data-view="split"] .slot-b {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
+
+  .stage-wrap[data-view="toggle"] .slot-a,
+  .stage-wrap[data-view="toggle"] .slot-b {
+    flex: 1;
+    min-height: 0;
+    display: none;
+  }
+  .stage-wrap[data-view="toggle"][data-active-side="a"] .slot-a {
+    display: flex;
+  }
+  .stage-wrap[data-view="toggle"][data-active-side="b"] .slot-b {
+    display: flex;
+  }
+
+  .photo-slot {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #07090c;
+    border: 1.5px solid var(--border);
+    align-items: center;
+    justify-content: center;
+    touch-action: none;
+  }
+  .photo-slot.slot-a {
+    border-color: rgba(232, 168, 56, 0.35);
+  }
+  .photo-slot.slot-b {
+    border-color: rgba(56, 193, 114, 0.35);
+  }
+  .photo-slot.comparing-orig {
+    border-color: var(--blue);
+  }
+
+  .photo-slot img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    pointer-events: none;
+    -webkit-user-drag: none;
+    transform-origin: 50% 35%;
+    will-change: transform;
+    transition: transform 0.14s ease-out;
+  }
+  .photo-slot.zoomed img {
+    object-fit: cover;
+  }
+  .photo-slot.panning img {
+    transition: none;
+  }
+
+  .slot-badge {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 4;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    pointer-events: none;
+  }
+  .badge-a {
+    background: rgba(20, 23, 29, 0.82);
+    color: var(--accent);
+    border: 1px solid rgba(232, 168, 56, 0.65);
+  }
+  .badge-b {
+    background: rgba(20, 23, 29, 0.82);
+    color: var(--green);
+    border: 1px solid rgba(56, 193, 114, 0.65);
+  }
+  .badge-orig {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 5;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 800;
+    background: rgba(77, 163, 255, 0.92);
+    color: #09111d;
+    display: none;
+    pointer-events: none;
+  }
+  .photo-slot.comparing-orig .badge-orig {
+    display: inline-flex;
+  }
+
+  .toggle-hint {
+    position: absolute;
+    bottom: 8px;
+    right: 8px;
+    z-index: 4;
+    padding: 4px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(12, 14, 18, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: var(--text);
+    display: none;
+    pointer-events: none;
+  }
+  .stage-wrap[data-view="toggle"] .toggle-hint {
+    display: inline-flex;
+  }
+
+  .zoom-hint {
+    position: absolute;
+    bottom: 8px;
+    left: 8px;
+    z-index: 4;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    background: rgba(232, 168, 56, 0.9);
+    color: #14120c;
+    display: none;
+    pointer-events: none;
+  }
+  .photo-slot.zoomed .zoom-hint {
+    display: inline-flex;
+  }
+
+  /* Empty / Loading Overlay inside Stage */
+  .stage-overlay {
+    position: absolute;
+    inset: 0 8px 6px;
+    border-radius: 12px;
+    background: rgba(12, 14, 18, 0.88);
+    border: 1px solid var(--border);
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 20px;
+    gap: 10px;
+  }
+  .stage-overlay[hidden] {
+    display: none;
+  }
+  .stage-overlay h3 {
+    margin: 0;
+    font-size: 15px;
+  }
+  .stage-overlay p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .overlay-btn {
+    padding: 10px 16px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #14120b;
+    font-weight: 800;
+    font-size: 13px;
+  }
+
+  /* --- Bottom Thumb Zone --- */
+  .thumb-zone {
+    flex-shrink: 0;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    padding: 8px 10px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .reason-chips {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 5px;
+  }
+  .chip-btn {
+    padding: 7px 4px;
+    border-radius: 9px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: all 0.12s;
+  }
+  .chip-btn.selected {
+    background: var(--accent-dim);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .vote-row {
+    display: grid;
+    grid-template-columns: 1.35fr 0.72fr 1.35fr;
+    gap: 8px;
+  }
+  .vote-btn {
+    min-height: 54px;
+    border-radius: 14px;
+    font-size: 15.5px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: transform 0.08s ease, filter 0.12s;
+  }
+  .vote-btn:active {
+    transform: scale(0.97);
+    filter: brightness(1.08);
+  }
+  .vote-a {
+    background: linear-gradient(135deg, #f2b749, #d4891e);
+    color: #141008;
+    box-shadow: 0 4px 14px rgba(232, 168, 56, 0.25);
+  }
+  .vote-skip {
+    background: var(--panel-2);
+    color: var(--muted);
+    border: 1px solid var(--border-hi);
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .vote-b {
+    background: linear-gradient(135deg, #43d17e, #249b56);
+    color: #08150d;
+    box-shadow: 0 4px 14px rgba(56, 193, 114, 0.24);
+  }
+
+  /* --- Settings Bottom Sheet --- */
+  .sheet-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.65);
+    z-index: 40;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+  }
+  .sheet-backdrop[hidden] {
+    display: none;
+  }
+  .sheet {
+    width: 100%;
+    max-width: 520px;
+    max-height: 82dvh;
+    overflow-y: auto;
+    background: var(--panel);
+    border-top: 1px solid var(--border-hi);
+    border-radius: 20px 20px 0 0;
+    padding: 14px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .sheet-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .sheet-head h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 800;
+  }
+  .sheet-close {
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .sheet-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .sheet-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .sheet-select, .sheet-input {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--panel);
+    border: 1px solid var(--border-hi);
+    color: var(--text);
+    font-size: 14px;
+    font-family: inherit;
+    outline: none;
+  }
+  .thr-presets {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .thr-preset {
+    padding: 8px 4px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .thr-preset.active {
+    background: var(--accent-dim);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .sheet-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .sheet-action {
+    width: 100%;
+    padding: 11px 14px;
+    border-radius: 11px;
+    font-size: 13.5px;
+    font-weight: 800;
+    text-align: center;
+  }
+  .sheet-action.primary {
+    background: var(--accent);
+    color: #141008;
+  }
+  .sheet-action.secondary {
+    background: var(--panel-2);
+    border: 1px solid var(--border-hi);
+    color: var(--text);
+  }
+  .sheet-action.danger {
+    background: var(--red-dim);
+    border: 1px solid rgba(240, 101, 101, 0.45);
+    color: var(--red);
+  }
+  .metrics-box {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* --- PIN Lock Overlay --- */
+  .pin-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(9, 11, 15, 0.97);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .pin-overlay[hidden] {
+    display: none;
+  }
+  .pin-card {
+    width: 100%;
+    max-width: 340px;
+    background: var(--panel);
+    border: 1px solid var(--border-hi);
+    border-radius: 20px;
+    padding: 22px 18px 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+  }
+  .pin-brand {
+    width: 44px;
+    height: 44px;
+    border-radius: 13px;
+    background: linear-gradient(135deg, #f5b942, #c97f19);
+    color: #141008;
+    font-weight: 900;
+    font-size: 18px;
+    display: grid;
+    place-items: center;
+  }
+  .pin-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 800;
+  }
+  .pin-sub {
+    margin: -6px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+  }
+  .pin-dots {
+    display: flex;
+    gap: 10px;
+    height: 22px;
+    align-items: center;
+  }
+  .pin-dot {
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    border: 2px solid var(--border-hi);
+    background: transparent;
+    transition: all 0.12s;
+  }
+  .pin-dot.filled {
+    background: var(--accent);
+    border-color: var(--accent);
+    transform: scale(1.1);
+  }
+  .pin-err {
+    min-height: 18px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--red);
+    text-align: center;
+  }
+  .pin-pad {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .pad-key {
+    height: 54px;
+    border-radius: 13px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--text);
+    display: grid;
+    place-items: center;
+  }
+  .pad-key:active {
+    background: #283040;
+    transform: scale(0.96);
+  }
+  .pad-key.fn {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .pad-key.submit {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #141008;
+    font-size: 14.5px;
+    font-weight: 800;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 132px;
+    transform: translateX(-50%) translateY(10px);
+    background: rgba(20, 24, 32, 0.94);
+    border: 1px solid var(--border-hi);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 700;
+    z-index: 50;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s, transform 0.18s;
+    white-space: nowrap;
+  }
+  .toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+</style>
+</head>
+<body>
+<div class="app-shell" id="appShell">
+  <!-- Top Bar -->
+  <header class="top-bar">
+    <div class="track-seg" id="trackSwitch" role="tablist" aria-label="트랙 전환">
+      <button type="button" class="track-btn active" id="trackStyleBtn" data-track="style" role="tab" aria-selected="true">색감·톤</button>
+      <button type="button" class="track-btn" id="trackHdBtn" data-track="hd_policy" role="tab" aria-selected="false">HD 화질</button>
+    </div>
+    <div class="top-right">
+      <span class="ver-pill" id="versionBadge" title="현재 모델 버전">v1</span>
+      <button type="button" class="gauge-btn" id="gaugeBtn" aria-label="자동 학습 설정 열기">
+        <span class="gauge-text" id="gaugeText">0 / 25</span>
+        <span class="gauge-mini-bar"><span class="gauge-mini-fill" id="gaugeFill"></span></span>
+        <span class="gear-ico" aria-hidden="true">⚙</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Live Auto-DPO Status Strip -->
+  <div class="status-strip" id="statusStrip">
+    <div class="status-left">
+      <span class="status-dot" id="statusDot"></span>
+      <span class="status-msg" id="statusMsg">모델을 불러오는 중…</span>
+    </div>
+    <span class="preload-tag" id="preloadTag">대기 0</span>
+  </div>
+
+  <!-- Stage Toolbar -->
+  <div class="stage-toolbar">
+    <button type="button" class="tool-pill" id="btnViewMode" aria-pressed="false">전체화면 A↔B</button>
+    <button type="button" class="tool-pill" id="btnZoom" aria-pressed="false">1:1 확대</button>
+    <button type="button" class="tool-pill" id="btnHoldOrig">길게 눌러 원본</button>
+  </div>
+
+  <!-- Center Comparison View -->
+  <main class="stage-wrap" id="stageWrap" data-view="split" data-active-side="a">
+    <div class="photo-slot slot-a" id="slotA" data-side="a">
+      <span class="slot-badge badge-a" id="badgeA">A</span>
+      <span class="badge-orig">원본 비교 중</span>
+      <span class="zoom-hint">1:1 · 드래그 이동</span>
+      <span class="toggle-hint">탭하여 B 보기 · 길게 원본</span>
+      <img id="imgA" alt="후보 A" decoding="async" />
+    </div>
+
+    <div class="photo-slot slot-b" id="slotB" data-side="b">
+      <span class="slot-badge badge-b" id="badgeB">B</span>
+      <span class="badge-orig">원본 비교 중</span>
+      <span class="zoom-hint">1:1 · 드래그 이동</span>
+      <span class="toggle-hint">탭하여 A 보기 · 길게 원본</span>
+      <img id="imgB" alt="후보 B" decoding="async" />
+    </div>
+
+    <div class="stage-overlay" id="stageOverlay">
+      <h3 id="overlayTitle">사진 준비 중…</h3>
+      <p id="overlayDesc">집 PC에서 A/B 후보를 렌더링하고 있습니다.</p>
+      <button type="button" class="overlay-btn" id="overlayBtn" hidden>다시 불러오기</button>
+    </div>
+  </main>
+
+  <!-- Bottom Thumb Zone -->
+  <footer class="thumb-zone">
+    <div class="reason-chips" id="reasonChips" role="group" aria-label="선택 사유">
+      <button type="button" class="chip-btn" data-tag="피부 자연">피부 자연</button>
+      <button type="button" class="chip-btn" data-tag="색감 좋음">색감 좋음</button>
+      <button type="button" class="chip-btn" data-tag="선명함">선명함</button>
+      <button type="button" class="chip-btn" data-tag="노이즈 깔끔">노이즈 깔끔</button>
+    </div>
+    <div class="vote-row">
+      <button type="button" class="vote-btn vote-a" id="btnPickA">A 선택</button>
+      <button type="button" class="vote-btn vote-skip" id="btnSkip">스킵</button>
+      <button type="button" class="vote-btn vote-b" id="btnPickB">B 선택</button>
+    </div>
+  </footer>
+</div>
+
+<!-- Settings Bottom Sheet -->
+<div class="sheet-backdrop" id="settingsBackdrop" hidden>
+  <section class="sheet" role="dialog" aria-modal="true" aria-label="자동 DPO 및 모델 설정">
+    <div class="sheet-head">
+      <h2>자동 DPO 학습 설정</h2>
+      <button type="button" class="sheet-close" id="btnCloseSettings">닫기</button>
+    </div>
+
+    <div class="sheet-card">
+      <span class="sheet-label">대상 모델 (데이터셋 · 체크포인트)</span>
+      <select class="sheet-select" id="modelSelect"></select>
+    </div>
+
+    <div class="sheet-card">
+      <div class="sheet-row">
+        <span class="sheet-label">자동 DPO 트리거 (N건 누적 시 자동 업그레이드)</span>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;">
+          <input type="checkbox" id="autoEnabledChk" checked />
+          자동 활성
+        </label>
+      </div>
+      <div class="thr-presets" id="thrPresets">
+        <button type="button" class="thr-preset" data-val="5">5건</button>
+        <button type="button" class="thr-preset" data-val="10">10건</button>
+        <button type="button" class="thr-preset" data-val="25">25건</button>
+        <button type="button" class="thr-preset" data-val="50">50건</button>
+      </div>
+      <div class="sheet-row">
+        <input type="number" class="sheet-input" id="thresholdInput" min="1" max="500" value="25" />
+        <button type="button" class="sheet-action primary" id="btnSaveConfig" style="width:auto;padding:10px 18px;white-space:nowrap;">저장</button>
+      </div>
+    </div>
+
+    <div class="sheet-card">
+      <span class="sheet-label">최근 자동 DPO 검증 결과</span>
+      <div class="metrics-box" id="lastRunBox">아직 자동 DPO 실행 이력이 없습니다.</div>
+      <button type="button" class="sheet-action secondary" id="btnTriggerNow">지금 DPO 검증 · 학습 실행</button>
+    </div>
+
+    <div class="sheet-row" style="gap:8px;">
+      <a href="/" class="sheet-action secondary" style="text-decoration:none;">PC 스튜디오 열기</a>
+      <button type="button" class="sheet-action danger" id="btnLogout" hidden>PIN 잠금</button>
+    </div>
+  </section>
+</div>
+
+<!-- PIN Lock Overlay -->
+<div class="pin-overlay" id="pinOverlay" hidden>
+  <div class="pin-card">
+    <div class="pin-brand">AW</div>
+    <h2 class="pin-title">PIN 잠금 해제</h2>
+    <p class="pin-sub" id="pinSub">집 PC 스튜디오 접속을 위해 4~6자리 PIN을 입력하세요.</p>
+    <div class="pin-dots" id="pinDots" aria-live="polite"></div>
+    <div class="pin-err" id="pinErr"></div>
+    <div class="pin-pad" id="pinPad">
+      <button type="button" class="pad-key" data-digit="1">1</button>
+      <button type="button" class="pad-key" data-digit="2">2</button>
+      <button type="button" class="pad-key" data-digit="3">3</button>
+      <button type="button" class="pad-key" data-digit="4">4</button>
+      <button type="button" class="pad-key" data-digit="5">5</button>
+      <button type="button" class="pad-key" data-digit="6">6</button>
+      <button type="button" class="pad-key" data-digit="7">7</button>
+      <button type="button" class="pad-key" data-digit="8">8</button>
+      <button type="button" class="pad-key" data-digit="9">9</button>
+      <button type="button" class="pad-key fn" data-action="clear">지우기</button>
+      <button type="button" class="pad-key" data-digit="0">0</button>
+      <button type="button" class="pad-key fn" data-action="back">⌫</button>
+    </div>
+    <button type="button" class="sheet-action primary" id="pinSubmitBtn">잠금 해제</button>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const PRELOAD_AHEAD = 2;
+  const ZOOM_SCALE = 2.4;
+
+  const state = {
+    auth: { pin_enabled: false, pin_length: 4, authenticated: true, required: false },
+    pinBuffer: "",
+    context: { datasets: [], style_models: [], hd_models: [], defaults: {} },
+    track: "style",
+    selected: { style: null, hd_policy: null },
+    autoDpo: null,
+    lastKnownVersion: null,
+    viewMode: "split",     // "split" | "toggle"
+    activeSide: "a",       // "a" | "b"
+    zoomed: false,
+    panX: 0,
+    panY: 0,
+    comparingOrig: false,
+    selectedTags: new Set(),
+    currentPair: null,
+    pairQueue: [],
+    recentPhotoIds: [],
+    refillRunning: false,
+    sessionEpoch: 0,
+    pollTimer: null,
+  };
+
+  // --- DOM refs ---
+  const $ = (id) => document.getElementById(id);
+  const trackStyleBtn = $("trackStyleBtn");
+  const trackHdBtn = $("trackHdBtn");
+  const versionBadge = $("versionBadge");
+  const gaugeBtn = $("gaugeBtn");
+  const gaugeText = $("gaugeText");
+  const gaugeFill = $("gaugeFill");
+  const statusStrip = $("statusStrip");
+  const statusMsg = $("statusMsg");
+  const preloadTag = $("preloadTag");
+  const btnViewMode = $("btnViewMode");
+  const btnZoom = $("btnZoom");
+  const btnHoldOrig = $("btnHoldOrig");
+  const stageWrap = $("stageWrap");
+  const slotA = $("slotA");
+  const slotB = $("slotB");
+  const imgA = $("imgA");
+  const imgB = $("imgB");
+  const stageOverlay = $("stageOverlay");
+  const overlayTitle = $("overlayTitle");
+  const overlayDesc = $("overlayDesc");
+  const overlayBtn = $("overlayBtn");
+  const reasonChips = $("reasonChips");
+  const btnPickA = $("btnPickA");
+  const btnSkip = $("btnSkip");
+  const btnPickB = $("btnPickB");
+  const settingsBackdrop = $("settingsBackdrop");
+  const btnCloseSettings = $("btnCloseSettings");
+  const modelSelect = $("modelSelect");
+  const autoEnabledChk = $("autoEnabledChk");
+  const thresholdInput = $("thresholdInput");
+  const thrPresets = $("thrPresets");
+  const btnSaveConfig = $("btnSaveConfig");
+  const btnTriggerNow = $("btnTriggerNow");
+  const lastRunBox = $("lastRunBox");
+  const btnLogout = $("btnLogout");
+  const pinOverlay = $("pinOverlay");
+  const pinDots = $("pinDots");
+  const pinSub = $("pinSub");
+  const pinErr = $("pinErr");
+  const pinPad = $("pinPad");
+  const pinSubmitBtn = $("pinSubmitBtn");
+  const toastEl = $("toast");
+
+  let toastTimer = null;
+  function showToast(msg, ms = 1800) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), ms);
+  }
+
+  function haptic(ms = 12) {
+    try { if (navigator.vibrate) navigator.vibrate(ms); } catch (_) {}
+  }
+
+  async function apiFetch(url, opts = {}) {
+    const res = await fetch(url, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    if (res.status === 401) {
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (data && data.auth_required) {
+        showPinLock();
+      }
+      const err = new Error((data && data.detail) || "PIN 인증이 필요합니다.");
+      err.status = 401;
+      throw err;
+    }
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        detail = j.detail || detail;
+      } catch (_) {}
+      const err = new Error(detail);
+      err.status = res.status;
+      throw err;
+    }
+    return res.json();
+  }
+
+  // --- PIN Authentication ---
+  function renderPinDots() {
+    const targetLen = Math.max(4, Math.min(6, state.auth.pin_length || 4));
+    pinDots.innerHTML = "";
+    for (let i = 0; i < targetLen; i++) {
+      const d = document.createElement("span");
+      d.className = "pin-dot" + (i < state.pinBuffer.length ? " filled" : "");
+      pinDots.appendChild(d);
+    }
+  }
+
+  function showPinLock() {
+    state.pinBuffer = "";
+    pinErr.textContent = "";
+    const len = state.auth.pin_length || 4;
+    pinSub.textContent = `집 PC 스튜디오 접속을 위해 ${len}자리 PIN을 입력하세요.`;
+    renderPinDots();
+    pinOverlay.hidden = false;
+  }
+
+  async function submitPin() {
+    if (state.pinBuffer.length < 4) {
+      pinErr.textContent = "PIN 4~6자리를 입력해 주세요.";
+      return;
+    }
+    pinErr.textContent = "";
+    pinSubmitBtn.disabled = true;
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: state.pinBuffer }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        pinErr.textContent = data.detail || "PIN이 일치하지 않습니다.";
+        state.pinBuffer = "";
+        renderPinDots();
+        haptic(40);
+        return;
+      }
+      state.auth = { ...state.auth, ...data, authenticated: true, required: false };
+      pinOverlay.hidden = true;
+      btnLogout.hidden = !state.auth.pin_enabled;
+      haptic(15);
+      await loadContextAndStart();
+    } catch (err) {
+      pinErr.textContent = "연결 오류: " + err.message;
+    } finally {
+      pinSubmitBtn.disabled = false;
+    }
+  }
+
+  pinPad.addEventListener("click", (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    const digit = btn.dataset.digit;
+    const action = btn.dataset.action;
+    const maxLen = Math.max(4, Math.min(6, state.auth.pin_length || 6));
+    if (digit !== undefined) {
+      if (state.pinBuffer.length < maxLen) {
+        state.pinBuffer += digit;
+        renderPinDots();
+        haptic(8);
+        if (state.auth.pin_length && state.pinBuffer.length === state.auth.pin_length) {
+          submitPin();
+        }
+      }
+    } else if (action === "back") {
+      state.pinBuffer = state.pinBuffer.slice(0, -1);
+      renderPinDots();
+    } else if (action === "clear") {
+      state.pinBuffer = "";
+      pinErr.textContent = "";
+      renderPinDots();
+    }
+  });
+  pinSubmitBtn.addEventListener("click", submitPin);
+
+  window.addEventListener("keydown", (e) => {
+    if (!pinOverlay.hidden) {
+      if (/^\d$/.test(e.key)) {
+        const maxLen = Math.max(4, Math.min(6, state.auth.pin_length || 6));
+        if (state.pinBuffer.length < maxLen) {
+          state.pinBuffer += e.key;
+          renderPinDots();
+          if (state.auth.pin_length && state.pinBuffer.length === state.auth.pin_length) submitPin();
+        }
+      } else if (e.key === "Backspace") {
+        state.pinBuffer = state.pinBuffer.slice(0, -1);
+        renderPinDots();
+      } else if (e.key === "Enter") {
+        submitPin();
+      }
+    }
+  });
+
+  // --- Model & Status Management ---
+  function currentModel() {
+    return state.selected[state.track];
+  }
+
+  function updateAutoDpoUI(dpo) {
+    if (!dpo) return;
+    const prevVer = state.lastKnownVersion;
+    state.autoDpo = dpo;
+    state.lastKnownVersion = dpo.version;
+
+    versionBadge.textContent = dpo.version_label || `v${dpo.version}`;
+    const cur = dpo.progress_current ?? 0;
+    const tgt = dpo.progress_target ?? dpo.threshold ?? 25;
+    gaugeText.textContent = `${cur} / ${tgt}`;
+    const pct = Math.max(0, Math.min(100, Math.round((cur / Math.max(1, tgt)) * 100)));
+    gaugeFill.style.width = pct + "%";
+
+    statusStrip.className = "status-strip" + (dpo.status ? ` state-${dpo.status}` : "");
+    if (dpo.status === "running") {
+      statusMsg.textContent = dpo.status_message || "자동 학습 중...";
+    } else if (dpo.status === "upgraded") {
+      statusMsg.textContent = dpo.status_message || `v${dpo.version} 업그레이드 완료!`;
+      versionBadge.classList.add("upgraded");
+    } else if (dpo.status === "rolled_back") {
+      statusMsg.textContent = dpo.status_message || `검증 미개선 · v${dpo.version} 자동 롤백 유지`;
+      versionBadge.classList.remove("upgraded");
+    } else if (dpo.status === "failed") {
+      statusMsg.textContent = dpo.status_message || "자동 학습 오류";
+      versionBadge.classList.remove("upgraded");
+    } else {
+      versionBadge.classList.remove("upgraded");
+      const fname = state.currentPair ? state.currentPair.photo_filename : "";
+      const mdl = currentModel();
+      statusMsg.textContent = fname
+        ? `${mdl ? mdl.name : ""} · ${fname}`
+        : `${mdl ? mdl.name : "준비 완료"}`;
+    }
+
+    // If model version upgraded in background, flush stale preloaded pairs so new votes test new version
+    if (prevVer !== null && dpo.version > prevVer) {
+      showToast(`🎉 v${dpo.version} 업그레이드 완료!`, 2600);
+      haptic(25);
+      state.pairQueue = [];
+      updatePreloadBadge();
+      refillQueue();
+    }
+
+    // Sync settings sheet fields if open
+    if (!settingsBackdrop.hidden) {
+      renderLastRunBox(dpo);
+    }
+
+    schedulePoll(dpo.running ? 1500 : 8000);
+  }
+
+  function renderLastRunBox(dpo) {
+    if (!dpo || !dpo.last_run) {
+      lastRunBox.textContent = "아직 자동 DPO 실행 이력이 없습니다.";
+      return;
+    }
+    const r = dpo.last_run;
+    const dec = r.promoted ? `승격 (v${r.old_version} → v${r.new_version})` : `자동 롤백 (v${r.old_version} 유지)`;
+    lastRunBox.textContent =
+      `결과: ${dec}\n` +
+      `검증 승률: ${(r.val_win_acc_before * 100).toFixed(1)}% → ${(r.val_win_acc_after * 100).toFixed(1)}%\n` +
+      `검증 오차: ${r.val_dist_before} → ${r.val_dist_after} (표본 ${r.train_pairs}+${r.val_pairs})\n` +
+      `사유: ${r.reason}`;
+  }
+
+  function schedulePoll(delayMs) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = setTimeout(pollAutoDpoStatus, delayMs);
+  }
+
+  async function pollAutoDpoStatus() {
+    const mdl = currentModel();
+    if (!mdl || !pinOverlay.hidden) return;
+    try {
+      const qs = new URLSearchParams({
+        dataset_name: mdl.dataset_name,
+        track: state.track,
+        model_name: mdl.name,
+        profile: mdl.profile,
+      });
+      const dpo = await apiFetch(`/api/mobile/auto-dpo/status?${qs.toString()}`);
+      if (currentModel() === mdl) {
+        updateAutoDpoUI(dpo);
+      }
+    } catch (_) {
+      schedulePoll(8000);
+    }
+  }
+
+  function updatePreloadBadge() {
+    preloadTag.textContent = `대기 ${state.pairQueue.length}`;
+  }
+
+  function preloadImage(url) {
+    return new Promise((resolve) => {
+      const im = new Image();
+      im.decoding = "async";
+      im.onload = () => {
+        if (im.decode) im.decode().catch(() => {}).finally(() => resolve(im));
+        else resolve(im);
+      };
+      im.onerror = () => resolve(im);
+      im.src = url;
+    });
+  }
+
+  async function fetchAndPreloadPair(mdl, epoch) {
+    const exclude = new Set(state.recentPhotoIds);
+    if (state.currentPair) exclude.add(state.currentPair.photo_id);
+    for (const q of state.pairQueue) exclude.add(q.photo_id);
+
+    const pair = await apiFetch("/api/mobile/pair", {
+      method: "POST",
+      body: JSON.stringify({
+        dataset_name: mdl.dataset_name,
+        track: state.track,
+        model_name: mdl.name,
+        profile: mdl.profile,
+        exclude_photo_ids: Array.from(exclude),
+      }),
+    });
+    if (epoch !== state.sessionEpoch) return null;
+
+    // Preload A, B, and Original in parallel so swaps & hold-to-compare are zero-latency
+    pair._preloaded = Promise.all([
+      preloadImage(pair.a_url),
+      preloadImage(pair.b_url),
+      preloadImage(pair.orig_url),
+    ]);
+    await pair._preloaded;
+    if (epoch !== state.sessionEpoch) return null;
+    return pair;
+  }
+
+  async function refillQueue() {
+    if (state.refillRunning) return;
+    const mdl = currentModel();
+    if (!mdl) return;
+    state.refillRunning = true;
+    const epoch = state.sessionEpoch;
+    try {
+      while (state.pairQueue.length < PRELOAD_AHEAD && epoch === state.sessionEpoch) {
+        const nextPair = await fetchAndPreloadPair(mdl, epoch);
+        if (!nextPair || epoch !== state.sessionEpoch) break;
+        state.pairQueue.push(nextPair);
+        updatePreloadBadge();
+      }
+    } catch (_) {
+      // Quietly retry on next action
+    } finally {
+      state.refillRunning = false;
+    }
+  }
+
+  function setVoteButtonsEnabled(enabled) {
+    btnPickA.disabled = !enabled;
+    btnSkip.disabled = !enabled;
+    btnPickB.disabled = !enabled;
+  }
+
+  function showOverlay(title, desc, showRetry = false) {
+    overlayTitle.textContent = title;
+    overlayDesc.textContent = desc;
+    overlayBtn.hidden = !showRetry;
+    stageOverlay.hidden = false;
+  }
+
+  function hideOverlay() {
+    stageOverlay.hidden = true;
+  }
+
+  function applyTransform() {
+    const t = state.zoomed
+      ? `translate3d(${state.panX}px, ${state.panY}px, 0) scale(${ZOOM_SCALE})`
+      : "translate3d(0, 0, 0) scale(1)";
+    imgA.style.transform = t;
+    imgB.style.transform = t;
+    slotA.classList.toggle("zoomed", state.zoomed);
+    slotB.classList.toggle("zoomed", state.zoomed);
+  }
+
+  function updateStageImages() {
+    const p = state.currentPair;
+    if (!p) return;
+    const useZoom = state.zoomed;
+    if (state.comparingOrig) {
+      const u = useZoom ? p.orig_zoom_url : p.orig_url;
+      if (imgA.dataset.curSrc !== u) { imgA.src = u; imgA.dataset.curSrc = u; }
+      if (imgB.dataset.curSrc !== u) { imgB.src = u; imgB.dataset.curSrc = u; }
+      slotA.classList.add("comparing-orig");
+      slotB.classList.add("comparing-orig");
+      btnHoldOrig.classList.add("holding");
+    } else {
+      const ua = useZoom ? p.a_zoom_url : p.a_url;
+      const ub = useZoom ? p.b_zoom_url : p.b_url;
+      if (imgA.dataset.curSrc !== ua) { imgA.src = ua; imgA.dataset.curSrc = ua; }
+      if (imgB.dataset.curSrc !== ub) { imgB.src = ub; imgB.dataset.curSrc = ub; }
+      slotA.classList.remove("comparing-orig");
+      slotB.classList.remove("comparing-orig");
+      btnHoldOrig.classList.remove("holding");
+    }
+    applyTransform();
+  }
+
+  function displayPair(pair) {
+    state.currentPair = pair;
+    state.comparingOrig = false;
+    state.panX = 0;
+    state.panY = 0;
+    state.recentPhotoIds.push(pair.photo_id);
+    if (state.recentPhotoIds.length > 4) state.recentPhotoIds.shift();
+
+    clearReasonChips();
+    updateStageImages();
+    hideOverlay();
+    setVoteButtonsEnabled(true);
+    if (pair.auto_dpo) {
+      updateAutoDpoUI(pair.auto_dpo);
+    }
+    updatePreloadBadge();
+  }
+
+  async function loadFirstPair() {
+    const mdl = currentModel();
+    state.sessionEpoch += 1;
+    const epoch = state.sessionEpoch;
+    state.currentPair = null;
+    state.pairQueue = [];
+    state.lastKnownVersion = null;
+    updatePreloadBadge();
+
+    if (!mdl) {
+      setVoteButtonsEnabled(false);
+      const trackLabel = state.track === "style" ? "색감·톤 스타일" : "HD 화질 정책";
+      showOverlay(
+        `학습된 ${trackLabel} 모델이 없습니다`,
+        "먼저 PC 스튜디오(/)에서 모델을 1회 학습한 뒤 모바일에서 A/B 강화를 시작하세요.",
+        true
+      );
+      statusStrip.className = "status-strip";
+      statusMsg.textContent = `${trackLabel} 모델 미학습`;
+      versionBadge.textContent = "v-";
+      gaugeText.textContent = "0 / 25";
+      gaugeFill.style.width = "0%";
+      return;
+    }
+
+    if (mdl.auto_dpo) updateAutoDpoUI(mdl.auto_dpo);
+    setVoteButtonsEnabled(false);
+    showOverlay("A/B 후보 준비 중…", `${mdl.dataset_name} / ${mdl.name} 렌더링 중`, false);
+
+    try {
+      const pair = await fetchAndPreloadPair(mdl, epoch);
+      if (!pair || epoch !== state.sessionEpoch) return;
+      displayPair(pair);
+      refillQueue();
+    } catch (err) {
+      if (err.status !== 401) {
+        showOverlay("후보를 불러오지 못했습니다", err.message, true);
+      }
+    }
+  }
+
+  // --- Voting ---
+  function clearReasonChips() {
+    state.selectedTags.clear();
+    reasonChips.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("selected"));
+  }
+
+  reasonChips.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip-btn");
+    if (!btn) return;
+    const tag = btn.dataset.tag;
+    if (state.selectedTags.has(tag)) {
+      state.selectedTags.delete(tag);
+      btn.classList.remove("selected");
+    } else {
+      state.selectedTags.add(tag);
+      btn.classList.add("selected");
+    }
+    haptic(6);
+  });
+
+  async function castVote(winner) {
+    const pair = state.currentPair;
+    if (!pair) return;
+    const tags = Array.from(state.selectedTags);
+    haptic(winner === "skip" ? 8 : 14);
+
+    // Instant zero-delay switch to preloaded pair if ready
+    const queued = state.pairQueue.shift();
+    if (queued) {
+      displayPair(queued);
+      refillQueue();
+    } else {
+      setVoteButtonsEnabled(false);
+      showOverlay("다음 사진 준비 중…", "후보를 렌더링하고 있습니다.", false);
+    }
+
+    // Fire vote request
+    try {
+      const resp = await apiFetch("/api/mobile/vote", {
+        method: "POST",
+        body: JSON.stringify({
+          dataset_name: pair.dataset_name,
+          track: pair.track,
+          model_name: pair.model_name,
+          profile: pair.profile,
+          model_version: pair.model_version,
+          photo_id: pair.photo_id,
+          photo_path: pair.photo_path,
+          feature_vector: pair.feature_vector,
+          candidate_a: pair.candidate_a,
+          candidate_b: pair.candidate_b,
+          candidate_a_label: pair.candidate_a_label,
+          candidate_b_label: pair.candidate_b_label,
+          winner,
+          tags,
+        }),
+      });
+      if (resp.auto_dpo) {
+        updateAutoDpoUI(resp.auto_dpo);
+        if (resp.auto_dpo.triggered) {
+          showToast("⚡ 자동 DPO 강화학습을 시작했습니다!", 2200);
+        }
+      }
+    } catch (err) {
+      if (err.status !== 401) showToast("투표 저장 오류: " + err.message, 2500);
+    }
+
+    // If queue was empty when user voted, fetch immediately
+    if (!queued) {
+      const mdl = currentModel();
+      const epoch = state.sessionEpoch;
+      try {
+        const nextPair = await fetchAndPreloadPair(mdl, epoch);
+        if (nextPair && epoch === state.sessionEpoch) {
+          displayPair(nextPair);
+          refillQueue();
+        }
+      } catch (err) {
+        if (err.status !== 401) showOverlay("다음 사진 오류", err.message, true);
+      }
+    }
+  }
+
+  btnPickA.addEventListener("click", () => castVote("a"));
+  btnSkip.addEventListener("click", () => castVote("skip"));
+  btnPickB.addEventListener("click", () => castVote("b"));
+  overlayBtn.addEventListener("click", () => loadContextAndStart());
+
+  // --- Track Switch ---
+  function setTrack(track) {
+    if (state.track === track) return;
+    state.track = track;
+    trackStyleBtn.classList.toggle("active", track === "style");
+    trackStyleBtn.setAttribute("aria-selected", String(track === "style"));
+    trackHdBtn.classList.toggle("active", track === "hd_policy");
+    trackHdBtn.setAttribute("aria-selected", String(track === "hd_policy"));
+    haptic(10);
+    loadFirstPair();
+  }
+  trackStyleBtn.addEventListener("click", () => setTrack("style"));
+  trackHdBtn.addEventListener("click", () => setTrack("hd_policy"));
+
+  // --- View Mode (Split vs Fullscreen A↔B Toggle) ---
+  function renderViewMode() {
+    stageWrap.dataset.view = state.viewMode;
+    stageWrap.dataset.activeSide = state.activeSide;
+    btnViewMode.classList.toggle("active", state.viewMode === "toggle");
+    btnViewMode.setAttribute("aria-pressed", String(state.viewMode === "toggle"));
+    btnViewMode.textContent = state.viewMode === "toggle"
+      ? `A↔B 전환 (${state.activeSide.toUpperCase()})`
+      : "전체화면 A↔B";
+  }
+
+  btnViewMode.addEventListener("click", () => {
+    state.viewMode = state.viewMode === "split" ? "toggle" : "split";
+    renderViewMode();
+    haptic(8);
+  });
+
+  // --- 1:1 Zoom Toggle ---
+  btnZoom.addEventListener("click", () => {
+    state.zoomed = !state.zoomed;
+    if (!state.zoomed) {
+      state.panX = 0;
+      state.panY = 0;
+    } else if (state.currentPair) {
+      // Preload crisp high-res zoom images
+      preloadImage(state.currentPair.a_zoom_url);
+      preloadImage(state.currentPair.b_zoom_url);
+      preloadImage(state.currentPair.orig_zoom_url);
+    }
+    btnZoom.classList.toggle("active", state.zoomed);
+    btnZoom.setAttribute("aria-pressed", String(state.zoomed));
+    btnZoom.textContent = state.zoomed ? "1:1 해제" : "1:1 확대";
+    updateStageImages();
+    haptic(8);
+  });
+
+  // --- Hold-to-Compare Original (Button + Long Press on Stage) ---
+  function setCompareOrig(active) {
+    if (state.comparingOrig === active) return;
+    state.comparingOrig = active;
+    updateStageImages();
+    if (active) haptic(10);
+  }
+
+  btnHoldOrig.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    setCompareOrig(true);
+  });
+  ["pointerup", "pointercancel", "pointerleave"].forEach((ev) => {
+    btnHoldOrig.addEventListener(ev, () => setCompareOrig(false));
+  });
+  btnHoldOrig.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  // Unified pointer gesture on photo slots:
+  // - Long press (>=220ms stationary) -> Hold-to-Compare Original
+  // - Drag when zoomed -> synchronized 1:1 pan across A and B
+  // - Quick tap in toggle view -> flip A ↔ B
+  function bindSlotGestures(slotEl) {
+    let down = false;
+    let startX = 0;
+    let startY = 0;
+    let basePanX = 0;
+    let basePanY = 0;
+    let moved = false;
+    let longPressTimer = null;
+    let longPressed = false;
+
+    slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    slotEl.addEventListener("pointerdown", (e) => {
+      if (!state.currentPair) return;
+      down = true;
+      moved = false;
+      longPressed = false;
+      startX = e.clientX;
+      startY = e.clientY;
+      basePanX = state.panX;
+      basePanY = state.panY;
+      if (slotEl.setPointerCapture) {
+        try { slotEl.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+      clearTimeout(longPressTimer);
+      longPressTimer = setTimeout(() => {
+        if (down && !moved) {
+          longPressed = true;
+          setCompareOrig(true);
+        }
+      }, 220);
+    });
+
+    slotEl.addEventListener("pointermove", (e) => {
+      if (!down) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (Math.hypot(dx, dy) > 8) {
+        moved = true;
+        clearTimeout(longPressTimer);
+      }
+      if (state.zoomed && moved && !longPressed) {
+        slotA.classList.add("panning");
+        slotB.classList.add("panning");
+        const maxPan = 180;
+        state.panX = Math.max(-maxPan, Math.min(maxPan, basePanX + dx));
+        state.panY = Math.max(-maxPan, Math.min(maxPan, basePanY + dy));
+        applyTransform();
+      }
+    });
+
+    function endGesture() {
+      if (!down) return;
+      down = false;
+      clearTimeout(longPressTimer);
+      slotA.classList.remove("panning");
+      slotB.classList.remove("panning");
+      if (longPressed) {
+        setCompareOrig(false);
+        longPressed = false;
+        return;
+      }
+      if (!moved && state.viewMode === "toggle") {
+        state.activeSide = state.activeSide === "a" ? "b" : "a";
+        renderViewMode();
+        haptic(6);
+      }
+    }
+
+    slotEl.addEventListener("pointerup", endGesture);
+    slotEl.addEventListener("pointercancel", endGesture);
+  }
+  bindSlotGestures(slotA);
+  bindSlotGestures(slotB);
+
+  // --- Settings Sheet ---
+  function syncThresholdPresets(val) {
+    const num = Number(val);
+    thrPresets.querySelectorAll(".thr-preset").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.val) === num);
+    });
+  }
+
+  function openSettings() {
+    const list = state.track === "style" ? state.context.style_models : state.context.hd_models;
+    const cur = currentModel();
+    modelSelect.innerHTML = "";
+    if (!list.length) {
+      const opt = document.createElement("option");
+      opt.textContent = "학습된 모델 없음";
+      modelSelect.appendChild(opt);
+    } else {
+      list.forEach((m, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = `${m.dataset_name} / ${m.name} (${m.profile} · ${m.version_label})`;
+        if (cur && cur.dataset_name === m.dataset_name && cur.name === m.name && cur.profile === m.profile) {
+          opt.selected = true;
+        }
+        modelSelect.appendChild(opt);
+      });
+    }
+
+    const dpo = state.autoDpo || (cur && cur.auto_dpo);
+    if (dpo) {
+      thresholdInput.value = String(dpo.threshold || 25);
+      autoEnabledChk.checked = Boolean(dpo.auto_enabled);
+      syncThresholdPresets(dpo.threshold || 25);
+      renderLastRunBox(dpo);
+    }
+    btnLogout.hidden = !state.auth.pin_enabled;
+    settingsBackdrop.hidden = false;
+  }
+
+  gaugeBtn.addEventListener("click", openSettings);
+  btnCloseSettings.addEventListener("click", () => { settingsBackdrop.hidden = true; });
+  settingsBackdrop.addEventListener("click", (e) => {
+    if (e.target === settingsBackdrop) settingsBackdrop.hidden = true;
+  });
+
+  thrPresets.addEventListener("click", (e) => {
+    const b = e.target.closest(".thr-preset");
+    if (!b) return;
+    thresholdInput.value = b.dataset.val;
+    syncThresholdPresets(b.dataset.val);
+  });
+  thresholdInput.addEventListener("input", () => syncThresholdPresets(thresholdInput.value));
+
+  modelSelect.addEventListener("change", () => {
+    const list = state.track === "style" ? state.context.style_models : state.context.hd_models;
+    const picked = list[Number(modelSelect.value)];
+    if (picked) {
+      state.selected[state.track] = picked;
+      settingsBackdrop.hidden = true;
+      loadFirstPair();
+    }
+  });
+
+  btnSaveConfig.addEventListener("click", async () => {
+    const mdl = currentModel();
+    if (!mdl) return;
+    const thr = Math.max(1, Math.min(500, Number(thresholdInput.value) || 25));
+    thresholdInput.value = String(thr);
+    try {
+      const dpo = await apiFetch("/api/mobile/auto-dpo/config", {
+        method: "POST",
+        body: JSON.stringify({
+          dataset_name: mdl.dataset_name,
+          track: state.track,
+          model_name: mdl.name,
+          profile: mdl.profile,
+          threshold: thr,
+          auto_enabled: autoEnabledChk.checked,
+        }),
+      });
+      updateAutoDpoUI(dpo);
+      showToast(`자동 DPO 기준: ${thr}건 저장 완료`);
+      settingsBackdrop.hidden = true;
+    } catch (err) {
+      showToast("설정 저장 실패: " + err.message, 2500);
+    }
+  });
+
+  btnTriggerNow.addEventListener("click", async () => {
+    const mdl = currentModel();
+    if (!mdl) return;
+    try {
+      const dpo = await apiFetch("/api/mobile/auto-dpo/trigger", {
+        method: "POST",
+        body: JSON.stringify({
+          dataset_name: mdl.dataset_name,
+          track: state.track,
+          model_name: mdl.name,
+          profile: mdl.profile,
+        }),
+      });
+      updateAutoDpoUI(dpo);
+      showToast("⚡ 자동 DPO 학습을 시작했습니다!");
+      settingsBackdrop.hidden = true;
+    } catch (err) {
+      showToast(err.message, 2500);
+    }
+  });
+
+  btnLogout.addEventListener("click", async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    } catch (_) {}
+    settingsBackdrop.hidden = true;
+    state.auth.authenticated = false;
+    state.auth.required = true;
+    showPinLock();
+  });
+
+  // --- Bootstrap ---
+  async function loadContextAndStart() {
+    const ctx = await apiFetch("/api/mobile/context");
+    state.context = ctx;
+    if (!state.selected.style && ctx.defaults && ctx.defaults.style) {
+      state.selected.style = ctx.defaults.style;
+    }
+    if (!state.selected.hd_policy && ctx.defaults && ctx.defaults.hd_policy) {
+      state.selected.hd_policy = ctx.defaults.hd_policy;
+    }
+    // If style has no models but hd_policy does, auto-switch to hd_policy on initial boot
+    if (!state.selected.style && state.selected.hd_policy) {
+      state.track = "hd_policy";
+      trackStyleBtn.classList.remove("active");
+      trackStyleBtn.setAttribute("aria-selected", "false");
+      trackHdBtn.classList.add("active");
+      trackHdBtn.setAttribute("aria-selected", "true");
+    }
+    renderViewMode();
+    await loadFirstPair();
+  }
+
+  async function init() {
+    renderViewMode();
+    try {
+      const auth = await fetch("/api/auth/status", { credentials: "same-origin" }).then((r) => r.json());
+      state.auth = auth;
+      btnLogout.hidden = !auth.pin_enabled;
+      if (auth.required && !auth.authenticated) {
+        showPinLock();
+        return;
+      }
+      await loadContextAndStart();
+    } catch (err) {
+      showOverlay("서버 연결 실패", err.message, true);
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

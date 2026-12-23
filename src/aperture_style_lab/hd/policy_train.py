@@ -52,6 +52,7 @@ class HdPreferenceFeedbackRecord(BaseModel):
     candidate_a_label: str = "policy_current"
     candidate_b_label: str = "explore_variant"
     winner: Literal["a", "b", "tie", "skip"]
+    tags: list[str] = Field(default_factory=list)
     notes: str = ""
 
 
