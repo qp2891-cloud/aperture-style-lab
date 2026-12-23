@@ -756,6 +756,108 @@
     color: var(--muted);
   }
   .s-chip b { color: var(--text); }
+
+  /* Synced Zoom & Pan A/B Comparison Stage (Step 3 & Step 4) */
+  .ab-zoom-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+    border-radius: 10px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+  }
+  .ab-zoom-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .ab-zoom-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-dim);
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .ab-zoom-readout {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--accent);
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+  }
+  .ab-zoom-hint {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .ab-hd-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 900px) {
+    .ab-hd-grid { grid-template-columns: 1fr; }
+  }
+  .ab-triple-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 1080px) {
+    .ab-triple-grid { grid-template-columns: 1fr; }
+  }
+  .ab-card-frame {
+    background: var(--panel-2);
+    padding: 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .ab-sync-viewport {
+    position: relative;
+    width: 100%;
+    height: clamp(440px, 58vh, 640px);
+    overflow: hidden;
+    border-radius: 8px;
+    background: #0a0c10;
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+    cursor: zoom-in;
+  }
+  .ab-sync-viewport.is-zoomed {
+    cursor: grab;
+  }
+  .ab-sync-viewport.is-panning {
+    cursor: grabbing;
+  }
+  .ab-sync-viewport img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    pointer-events: none;
+    -webkit-user-drag: none;
+    transform-origin: 50% 50%;
+    will-change: transform;
+    transition: transform 0.12s ease-out;
+  }
+  .ab-sync-viewport.is-panning img {
+    transition: none;
+  }
 </style>
 </head>
 <body>
@@ -2342,11 +2444,161 @@
     } catch (_) {}
   }
 
+  // Shared Synced Zoom & Pan controller for Step 3 & Step 4 A/B comparison viewports
+  function buildSyncedZoomBarHtml(prefix, subtitle) {
+    return `
+      <div class="ab-zoom-bar" data-sync-toolbar>
+        <div class="ab-zoom-btns">
+          <button type="button" class="sm ab-zoom-btn active" id="${prefix}Zoom1Btn" data-zoom-set="1">1×</button>
+          <button type="button" class="sm ab-zoom-btn" id="${prefix}Zoom2Btn" data-zoom-set="2">2×</button>
+          <button type="button" class="sm ab-zoom-btn" id="${prefix}Zoom4Btn" data-zoom-set="4">4×</button>
+          <button type="button" class="sm" id="${prefix}ZoomResetBtn" data-zoom-reset>초기화</button>
+          <span class="ab-zoom-readout" id="${prefix}ZoomReadout" data-zoom-readout>1.0×</span>
+        </div>
+        <span class="ab-zoom-hint">${esc(subtitle || '마우스 휠 확대 · 드래그 시 A/B 좌표 동기화 이동 · 더블클릭 2× 토글')}</span>
+      </div>
+    `;
+  }
+
+  function attachSyncedZoom(stageRoot) {
+    if (!stageRoot) return null;
+    const viewports = Array.from(stageRoot.querySelectorAll('[data-sync-viewport]'));
+    const imgs = viewports.map((vp) => vp.querySelector('img')).filter(Boolean);
+    const toolbar = stageRoot.querySelector('[data-sync-toolbar]');
+    const readout = stageRoot.querySelector('[data-zoom-readout]');
+    const zoomBtns = Array.from(stageRoot.querySelectorAll('[data-zoom-set]'));
+    const resetBtn = stageRoot.querySelector('[data-zoom-reset]');
+    if (!viewports.length || !imgs.length) return null;
+
+    const MIN_SCALE = 1;
+    const MAX_SCALE = 6;
+    let scale = 1;
+    let panX = 0;
+    let panY = 0;
+
+    function clampPan(s, x, y, refVp) {
+      if (s <= 1.001) return { x: 0, y: 0 };
+      const rect = (refVp || viewports[0]).getBoundingClientRect();
+      const maxX = Math.max(80, (rect.width * (s - 1)) / 2);
+      const maxY = Math.max(80, (rect.height * (s - 1)) / 2);
+      return {
+        x: Math.max(-maxX, Math.min(maxX, x)),
+        y: Math.max(-maxY, Math.min(maxY, y)),
+      };
+    }
+
+    function applyTransform() {
+      const t = `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) scale(${scale.toFixed(3)})`;
+      for (const im of imgs) im.style.transform = t;
+      const zoomed = scale > 1.01;
+      for (const vp of viewports) vp.classList.toggle('is-zoomed', zoomed);
+      stageRoot.dataset.zoom = scale.toFixed(2);
+      stageRoot.dataset.panX = panX.toFixed(1);
+      stageRoot.dataset.panY = panY.toFixed(1);
+      if (readout) readout.textContent = `${scale.toFixed(1)}×`;
+      for (const b of zoomBtns) {
+        const target = Number(b.dataset.zoomSet);
+        b.classList.toggle('active', Math.abs(scale - target) < 0.08);
+      }
+    }
+
+    function setZoomLevel(nextScale, anchorVp, anchorClientX, anchorClientY) {
+      const clampedScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, nextScale));
+      const finalScale = clampedScale < 1.04 ? 1 : clampedScale;
+      const refVp = anchorVp || viewports[0];
+      const rect = refVp.getBoundingClientRect();
+
+      if (finalScale === 1) {
+        scale = 1;
+        panX = 0;
+        panY = 0;
+      } else if (anchorClientX != null && anchorClientY != null && rect.width > 0 && rect.height > 0) {
+        const cx = anchorClientX - (rect.left + rect.width / 2);
+        const cy = anchorClientY - (rect.top + rect.height / 2);
+        const ratio = finalScale / scale;
+        const clamped = clampPan(finalScale, cx - (cx - panX) * ratio, cy - (cy - panY) * ratio, refVp);
+        scale = finalScale;
+        panX = clamped.x;
+        panY = clamped.y;
+      } else {
+        // Button preset: focus slightly toward upper-center portrait eyes/face when starting from 1×
+        const ratio = finalScale / scale;
+        const rawX = scale <= 1.01 ? 0 : panX * ratio;
+        const rawY = scale <= 1.01 ? (rect.height > 0 ? rect.height * 0.14 * (finalScale - 1) : 0) : panY * ratio;
+        const clamped = clampPan(finalScale, rawX, rawY, refVp);
+        scale = finalScale;
+        panX = clamped.x;
+        panY = clamped.y;
+      }
+      applyTransform();
+    }
+
+    if (toolbar) {
+      zoomBtns.forEach((btn) => {
+        btn.addEventListener('click', () => setZoomLevel(Number(btn.dataset.zoomSet) || 1));
+      });
+      if (resetBtn) {
+        resetBtn.addEventListener('click', () => setZoomLevel(1));
+      }
+    }
+
+    for (const vp of viewports) {
+      vp.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.25 : 0.8;
+        setZoomLevel(scale * factor, vp, e.clientX, e.clientY);
+      }, { passive: false });
+
+      vp.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        setZoomLevel(scale > 1.2 ? 1 : 2, vp, e.clientX, e.clientY);
+      });
+
+      let dragging = false;
+      let startX = 0;
+      let startY = 0;
+      let basePanX = 0;
+      let basePanY = 0;
+
+      vp.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || scale <= 1.01) return;
+        dragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        basePanX = panX;
+        basePanY = panY;
+        if (vp.setPointerCapture) {
+          try { vp.setPointerCapture(e.pointerId); } catch (_) {}
+        }
+        for (const v of viewports) v.classList.add('is-panning');
+      });
+
+      vp.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const clamped = clampPan(scale, basePanX + (e.clientX - startX), basePanY + (e.clientY - startY), vp);
+        panX = clamped.x;
+        panY = clamped.y;
+        applyTransform();
+      });
+
+      function stopDrag() {
+        if (!dragging) return;
+        dragging = false;
+        for (const v of viewports) v.classList.remove('is-panning');
+      }
+      vp.addEventListener('pointerup', stopDrag);
+      vp.addEventListener('pointercancel', stopDrag);
+    }
+
+    applyTransform();
+    return { setZoomLevel, reset: () => setZoomLevel(1) };
+  }
+
   async function renderAbCandidateBlob(photoPath, profile, sliders) {
     const res = await fetch(`/api/datasets/${encodeURIComponent(state.dataset.name)}/ab/render`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ photo_path: photoPath, profile, sliders, max_side: 440 }),
+      body: JSON.stringify({ photo_path: photoPath, profile, sliders, max_side: 1440 }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
@@ -2371,7 +2623,7 @@
       });
       currentAbSample = samp;
       revokeAbBlobs();
-      $('abStageBox').innerHTML = '<div style="padding:20px;color:var(--muted);">후보 A / B 렌더링 중…</div>';
+      $('abStageBox').innerHTML = '<div style="padding:20px;color:var(--muted);">후보 A / B 고화질(1440px) 렌더링 중…</div>';
       const [urlA, urlB] = await Promise.all([
         renderAbCandidateBlob(samp.photo_path, samp.profile, samp.candidate_a),
         renderAbCandidateBlob(samp.photo_path, samp.profile, samp.candidate_b),
@@ -2385,19 +2637,34 @@
       $('abStageBox').className = '';
       $('abStageBox').style.padding = '0';
       $('abStageBox').innerHTML = `
-        <div class="triple-row" style="border-radius:10px;overflow:hidden;border:1px solid var(--border);">
-          <div class="thumb-box">
-            <img src="${thumbUrl(state.dataset.name, samp.photo_path, 440)}" alt="원본" />
-            <span class="thumb-tag">원본</span>
-            <div class="thumb-name">${esc(samp.photo_filename)}</div>
-          </div>
-          <div class="thumb-box">
-            <img src="${urlA}" alt="후보 A" />
-            <span class="thumb-tag edit">후보 A · 현재 모델</span>
-          </div>
-          <div class="thumb-box">
-            <img src="${urlB}" alt="후보 B" />
-            <span class="thumb-tag ref">후보 B · ${esc(samp.candidate_b_label)}</span>
+        <div id="abSyncStage" data-zoom="1.00" data-pan-x="0.0" data-pan-y="0.0">
+          ${buildSyncedZoomBarHtml('ab', '1440px 고화질 · 마우스 휠 줌 & 드래그 시 원본·A·B 동기화 이동')}
+          <div class="ab-triple-grid">
+            <div class="ab-card-frame">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <b>원본</b>
+                <span class="sys-badge">${esc(samp.photo_filename)}</span>
+              </div>
+              <div class="ab-sync-viewport" data-sync-viewport="orig">
+                <img id="abOrigImg" src="${thumbUrl(state.dataset.name, samp.photo_path, 1440)}" alt="원본" />
+              </div>
+            </div>
+            <div class="ab-card-frame">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <b>후보 A · 현재 모델</b>
+              </div>
+              <div class="ab-sync-viewport" data-sync-viewport="a">
+                <img id="abImgA" src="${urlA}" alt="후보 A" />
+              </div>
+            </div>
+            <div class="ab-card-frame">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <b>후보 B · ${esc(samp.candidate_b_label)}</b>
+              </div>
+              <div class="ab-sync-viewport" data-sync-viewport="b">
+                <img id="abImgB" src="${urlB}" alt="후보 B" />
+              </div>
+            </div>
           </div>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;">
@@ -2410,6 +2677,7 @@
           </div>
         </div>
       `;
+      attachSyncedZoom($('abSyncStage'));
     } catch (err) {
       toast('A/B 샘플 로드 실패: ' + err.message, 4000);
     } finally {
@@ -2658,20 +2926,30 @@
     } catch (_) {}
   }
 
+  let hdAbBlobUrls = [];
+  function revokeHdAbBlobs() {
+    for (const u of hdAbBlobUrls) {
+      try { URL.revokeObjectURL(u); } catch (_) {}
+    }
+    hdAbBlobUrls = [];
+  }
+
   async function fetchHdAbPreviewBlob(photoPath, params) {
     const resp = await fetch(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/ab/render`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ photo_path: photoPath, params, max_side: 440 }),
+      body: JSON.stringify({ photo_path: photoPath, params, max_side: 1440 }),
     });
     if (!resp.ok) throw new Error('HD 미리보기 렌더링 실패');
-    return URL.createObjectURL(await resp.blob());
+    const url = URL.createObjectURL(await resp.blob());
+    hdAbBlobUrls.push(url);
+    return url;
   }
 
   $('hdAbSampleBtn').addEventListener('click', async () => {
     if (!state.dataset) { toast('먼저 데이터셋을 선택하세요.', 3000); return; }
     const box = $('hdAbStageBox');
-    box.innerHTML = '<p style="color:var(--muted);">HD A/B 후보 생성 중…</p>';
+    box.innerHTML = '<p style="color:var(--muted);">HD A/B 고화질(1440px) 후보 생성 중…</p>';
     try {
       const sample = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/ab/sample`, {
         method: 'POST',
@@ -2682,6 +2960,7 @@
         }),
       });
       currentHdAbSample = sample;
+      revokeHdAbBlobs();
       const [urlA, urlB] = await Promise.all([
         fetchHdAbPreviewBlob(sample.photo_path, sample.candidate_a),
         fetchHdAbPreviewBlob(sample.photo_path, sample.candidate_b),
@@ -2690,22 +2969,29 @@
       box.className = '';
       box.style.padding = '8px 0';
       box.innerHTML = `
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
-          <div style="background:var(--panel-2);padding:10px;border-radius:8px;border:1px solid var(--border);">
-            <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-              <b>후보 A · 현재 정책</b>
-              <button type="button" class="sm btn-accent" id="hdVoteABtn">A 선택</button>
+        <div id="hdAbSyncStage" data-zoom="1.00" data-pan-x="0.0" data-pan-y="0.0">
+          ${buildSyncedZoomBarHtml('hdAb', '1440px 고화질 · 마우스 휠 줌 & 드래그 시 A/B 눈·피부·머리카락 동기화 비교')}
+          <div class="ab-hd-grid">
+            <div class="ab-card-frame">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <b>후보 A · 현재 정책</b>
+                <button type="button" class="sm btn-accent" id="hdVoteABtn">A 선택</button>
+              </div>
+              <div class="ab-sync-viewport" data-sync-viewport="a">
+                <img id="hdAbImgA" src="${urlA}" alt="HD 후보 A" />
+              </div>
+              <div style="font-size:11px;color:var(--muted);">${pFmt(sample.candidate_a)}</div>
             </div>
-            <img src="${urlA}" style="width:100%;border-radius:6px;max-height:300px;object-fit:contain;background:#0d0f14;" />
-            <div style="font-size:11px;color:var(--muted);margin-top:6px;">${pFmt(sample.candidate_a)}</div>
-          </div>
-          <div style="background:var(--panel-2);padding:10px;border-radius:8px;border:1px solid var(--border);">
-            <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-              <b>후보 B · ${esc(sample.candidate_b_label)}</b>
-              <button type="button" class="sm btn-accent" id="hdVoteBBtn">B 선택</button>
+            <div class="ab-card-frame">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <b>후보 B · ${esc(sample.candidate_b_label)}</b>
+                <button type="button" class="sm btn-accent" id="hdVoteBBtn">B 선택</button>
+              </div>
+              <div class="ab-sync-viewport" data-sync-viewport="b">
+                <img id="hdAbImgB" src="${urlB}" alt="HD 후보 B" />
+              </div>
+              <div style="font-size:11px;color:var(--muted);">${pFmt(sample.candidate_b)}</div>
             </div>
-            <img src="${urlB}" style="width:100%;border-radius:6px;max-height:300px;object-fit:contain;background:#0d0f14;" />
-            <div style="font-size:11px;color:var(--muted);margin-top:6px;">${pFmt(sample.candidate_b)}</div>
           </div>
         </div>
         <div style="display:flex;gap:8px;justify-content:center;margin-top:10px;">
@@ -2713,6 +2999,7 @@
           <button type="button" class="sm" id="hdVoteSkipBtn">건너뛰기 (Skip)</button>
         </div>
       `;
+      attachSyncedZoom($('hdAbSyncStage'));
       $('hdVoteABtn').addEventListener('click', () => submitHdAbVote('a'));
       $('hdVoteBBtn').addEventListener('click', () => submitHdAbVote('b'));
       $('hdVoteTieBtn').addEventListener('click', () => submitHdAbVote('tie'));

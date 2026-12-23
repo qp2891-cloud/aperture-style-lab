@@ -156,7 +156,7 @@ class AbRenderRequest(BaseModel):
     photo_path: str = Field(..., min_length=1)
     profile: Literal["core13", "full40"] = DEFAULT_PROFILE
     sliders: dict[str, float]
-    max_side: int = Field(480, ge=64, le=1200)
+    max_side: int = Field(1440, ge=64, le=2048)
 
 
 class FeedbackRequest(BaseModel):
@@ -205,7 +205,7 @@ class HdPolicyAbSampleRequest(BaseModel):
 class HdPolicyAbRenderRequest(BaseModel):
     photo_path: str = Field(..., min_length=1)
     params: dict[str, float]
-    max_side: int = Field(480, ge=64, le=1200)
+    max_side: int = Field(1440, ge=64, le=2048)
 
 
 class HdPolicyFeedbackRequest(BaseModel):
@@ -1376,7 +1376,7 @@ def create_app(
             255,
         ).astype(np.uint8)
         buf = io.BytesIO()
-        Image.fromarray(out_u8, mode="RGB").save(buf, format="JPEG", quality=88, optimize=True)
+        Image.fromarray(out_u8, mode="RGB").save(buf, format="JPEG", quality=92, optimize=True)
         return Response(content=buf.getvalue(), media_type="image/jpeg")
 
     @app.post("/api/datasets/{name}/feedback")
@@ -1591,7 +1591,7 @@ def create_app(
         rgb_u8 = np.asarray(res.image.convert("RGB"), dtype=np.uint8)
         out_u8 = render_hd_policy_preview_u8(rgb_u8, req.params)
         buf = io.BytesIO()
-        Image.fromarray(out_u8, mode="RGB").save(buf, format="JPEG", quality=90, optimize=True)
+        Image.fromarray(out_u8, mode="RGB").save(buf, format="JPEG", quality=92, optimize=True)
         return Response(content=buf.getvalue(), media_type="image/jpeg")
 
     @app.post("/api/datasets/{name}/hd/policy/feedback")
@@ -1788,7 +1788,7 @@ def create_app(
     def get_thumbnail(
         dataset: str = Query(..., min_length=1),
         path: str = Query(..., min_length=1),
-        max_side: int = Query(360, ge=64, le=1600),
+        max_side: int = Query(360, ge=64, le=2048),
     ) -> Response:
         try:
             ds = store.load(dataset)
@@ -2042,9 +2042,9 @@ def create_app(
             "orig_url": f"/api/mobile/render/{render_id}?variant=orig&max_side=720",
             "a_url": f"/api/mobile/render/{render_id}?variant=a&max_side=720",
             "b_url": f"/api/mobile/render/{render_id}?variant=b&max_side=720",
-            "orig_zoom_url": f"/api/mobile/render/{render_id}?variant=orig&max_side=1200",
-            "a_zoom_url": f"/api/mobile/render/{render_id}?variant=a&max_side=1200",
-            "b_zoom_url": f"/api/mobile/render/{render_id}?variant=b&max_side=1200",
+            "orig_zoom_url": f"/api/mobile/render/{render_id}?variant=orig&max_side=1440",
+            "a_zoom_url": f"/api/mobile/render/{render_id}?variant=a&max_side=1440",
+            "b_zoom_url": f"/api/mobile/render/{render_id}?variant=b&max_side=1440",
             "auto_dpo": auto_status,
         }
 
@@ -2052,7 +2052,7 @@ def create_app(
     def mobile_render(
         render_id: str,
         variant: Literal["orig", "a", "b"] = Query("a"),
-        max_side: int = Query(720, ge=128, le=1600),
+        max_side: int = Query(720, ge=128, le=2048),
     ) -> Response:
         entry = mobile_render_cache.get(render_id)
         if entry is None:

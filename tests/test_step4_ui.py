@@ -351,3 +351,213 @@ def test_large_9420_raw_dataset_dropdown_cap_no_freeze(tmp_path: Path) -> None:
         thread.join(timeout=5.0)
 
     assert page_errors == [], f"Page errors: {page_errors}"
+
+
+def test_step3_and_step4_synced_zoom_1440px_resolution(tmp_path: Path) -> None:
+    """Verify PC Step 3 & Step 4 A/B stages render >=1440px and keep A/B synced on buttons, wheel, and drag."""
+    pw_mod = pytest.importorskip("playwright.sync_api")
+
+    from aperture_style_lab.hd.policy_train import train_hd_policy_model
+    from aperture_style_lab.renderer.inverse_fit import fit_dataset
+    from aperture_style_lab.training.train import train_style_model
+
+    ws = tmp_path / "workspace"
+    exports = tmp_path / "exports"
+    raw_dir = tmp_path / "raw"
+    edited_dir = tmp_path / "edited"
+    raw_dir.mkdir()
+    edited_dir.mkdir()
+
+    # Use 1600x1200 high-res portrait source so 1440px rendering produces exact 1440px width
+    def _make_hi_res(path: Path, bg: tuple[int, int, int], skin: tuple[int, int, int]) -> None:
+        img = Image.new("RGB", (1600, 1200), bg)
+        draw = ImageDraw.Draw(img)
+        draw.ellipse([540, 180, 1060, 820], fill=skin)
+        draw.ellipse([660, 410, 725, 465], fill=(30, 26, 24))
+        draw.ellipse([875, 410, 940, 465], fill=(30, 26, 24))
+        draw.arc([710, 580, 890, 700], start=10, end=170, fill=(165, 85, 80), width=10)
+        img.save(path, format="JPEG", quality=92)
+
+    _make_hi_res(raw_dir / "IMG_HD01.jpg", (36, 42, 52), (195, 155, 130))
+    _make_hi_res(edited_dir / "IMG_HD01_edit.jpg", (48, 50, 56), (212, 166, 135))
+
+    store = DatasetStore(base_dir=ws / "datasets")
+    ds = match_folders(raw_dir=raw_dir, edited_dir=edited_dir, dataset_name="zoom_ds", profile="core13")
+    store.save(ds)
+    store.bulk_confirm("zoom_ds", min_confidence=0.45)
+
+    fit_dataset(store, "zoom_ds", profile="core13", steps=14, resolution=96, prior_weight=0.02, device="cpu")
+    train_style_model(
+        store,
+        "zoom_ds",
+        "zoom_style",
+        profile="core13",
+        epochs=12,
+        e2e_epochs=1,
+        e2e_resolution=64,
+        device="cpu",
+        exports_dir=exports,
+    )
+    train_hd_policy_model(
+        store,
+        "zoom_ds",
+        "zoom_hd",
+        profile="hd_core9",
+        epochs=12,
+        device="cpu",
+        exports_dir=exports,
+    )
+
+    app = create_app(workspace_dir=ws, exports_dir=exports, pin="")
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    for _ in range(60):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.08)
+
+    chrome_exe = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    launch_kwargs: dict[str, object] = {"headless": True}
+    if chrome_exe.is_file():
+        launch_kwargs["executable_path"] = str(chrome_exe)
+
+    page_errors: list[str] = []
+
+    def _verify_synced_stage(page, stage_id: str, prefix: str, img_ids: list[str]) -> None:
+        # Check generous container height and >=1440px rendered resolution
+        dims = page.evaluate(
+            """([stageId, ids]) => {
+                const vps = Array.from(document.querySelectorAll(`#${stageId} [data-sync-viewport]`));
+                const imgs = ids.map(id => document.getElementById(id));
+                return {
+                    minHeight: Math.min(...vps.map(v => v.getBoundingClientRect().height)),
+                    widths: imgs.map(im => im.naturalWidth),
+                };
+            }""",
+            [stage_id, img_ids],
+        )
+        assert dims["minHeight"] >= 420, f"{stage_id} viewport height too small: {dims}"
+        assert all(w >= 1440 for w in dims["widths"]), f"{stage_id} images not >=1440px: {dims}"
+
+        # 2× and 4× preset buttons keep all synced images identical
+        page.click(f"#{prefix}Zoom2Btn")
+        st2 = page.evaluate(
+            """([stageId, ids]) => ({
+                zoom: document.getElementById(stageId).dataset.zoom,
+                transforms: ids.map(id => document.getElementById(id).style.transform),
+            })""",
+            [stage_id, img_ids],
+        )
+        assert st2["zoom"] == "2.00"
+        assert len(set(st2["transforms"])) == 1 and "scale(2)" in st2["transforms"][0]
+
+        page.click(f"#{prefix}Zoom4Btn")
+        st4 = page.evaluate(
+            """([stageId, ids]) => ({
+                zoom: document.getElementById(stageId).dataset.zoom,
+                transforms: ids.map(id => document.getElementById(id).style.transform),
+            })""",
+            [stage_id, img_ids],
+        )
+        assert st4["zoom"] == "4.00"
+        assert len(set(st4["transforms"])) == 1 and "scale(4)" in st4["transforms"][0]
+
+        # Wheel zoom on viewport A syncs all viewports
+        vp_a = page.locator(f"#{stage_id} [data-sync-viewport='a']")
+        box = vp_a.bounding_box()
+        assert box is not None
+        cx = box["x"] + box["width"] * 0.6
+        cy = box["y"] + box["height"] * 0.4
+        vp_a.dispatch_event("wheel", {"deltaY": -120, "clientX": cx, "clientY": cy})
+        st_wheel = page.evaluate(
+            """([stageId, ids]) => ({
+                zoom: Number(document.getElementById(stageId).dataset.zoom),
+                transforms: ids.map(id => document.getElementById(id).style.transform),
+            })""",
+            [stage_id, img_ids],
+        )
+        assert st_wheel["zoom"] > 4.0
+        assert len(set(st_wheel["transforms"])) == 1
+
+        # Drag pan on viewport A syncs exact coordinates across all viewports
+        before_pan = page.evaluate(
+            f"() => [Number(document.getElementById('{stage_id}').dataset.panX), Number(document.getElementById('{stage_id}').dataset.panY)]"
+        )
+        vp_a.dispatch_event("pointerdown", {"button": 0, "clientX": cx, "clientY": cy, "pointerId": 9})
+        vp_a.dispatch_event("pointermove", {"button": 0, "clientX": cx + 60, "clientY": cy - 45, "pointerId": 9})
+        vp_a.dispatch_event("pointerup", {"button": 0, "clientX": cx + 60, "clientY": cy - 45, "pointerId": 9})
+        after_pan = page.evaluate(
+            """([stageId, ids]) => ({
+                panX: Number(document.getElementById(stageId).dataset.panX),
+                panY: Number(document.getElementById(stageId).dataset.panY),
+                transforms: ids.map(id => document.getElementById(id).style.transform),
+            })""",
+            [stage_id, img_ids],
+        )
+        assert after_pan["panX"] != before_pan[0] or after_pan["panY"] != before_pan[1]
+        assert len(set(after_pan["transforms"])) == 1
+
+        # Reset button returns cleanly to 1× (0, 0)
+        page.click(f"#{prefix}ZoomResetBtn")
+        st_rst = page.evaluate(
+            """([stageId, ids]) => ({
+                zoom: document.getElementById(stageId).dataset.zoom,
+                panX: document.getElementById(stageId).dataset.panX,
+                panY: document.getElementById(stageId).dataset.panY,
+                transforms: ids.map(id => document.getElementById(id).style.transform),
+            })""",
+            [stage_id, img_ids],
+        )
+        assert st_rst["zoom"] == "1.00" and st_rst["panX"] == "0.0" and st_rst["panY"] == "0.0"
+        assert len(set(st_rst["transforms"])) == 1
+
+    try:
+        with pw_mod.sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kwargs)
+            page = browser.new_page(viewport={"width": 1440, "height": 960})
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            page.wait_for_function(
+                "Array.from(document.getElementById('savedSelect').options).some(o => o.value === 'zoom_ds')",
+                timeout=10000,
+            )
+            page.select_option("#savedSelect", "zoom_ds")
+            page.wait_for_function("document.getElementById('dsNameIn').value === 'zoom_ds'", timeout=5000)
+
+            # 1) Step 3 A/B Synced Zoom & Pan (Orig + A + B at 1440px)
+            page.click("#tabStep3")
+            page.fill("#styleNameIn", "zoom_style")
+            page.select_option("#trainProfileIn", "core13")
+            page.click("#abSampleBtn")
+            page.wait_for_selector("#abSyncStage", timeout=20000)
+            page.wait_for_function(
+                "['abOrigImg','abImgA','abImgB'].every(id => { const el = document.getElementById(id); return el && el.complete && el.naturalWidth >= 1440; })",
+                timeout=20000,
+            )
+            _verify_synced_stage(page, "abSyncStage", "ab", ["abOrigImg", "abImgA", "abImgB"])
+
+            # 2) Step 4 HD A/B Synced Zoom & Pan (A + B at 1440px)
+            page.click("#tabStep4")
+            page.fill("#hdPolicyNameIn", "zoom_hd")
+            page.select_option("#hdPolicyProfileIn", "hd_core9")
+            page.click("#hdAbSampleBtn")
+            page.wait_for_selector("#hdAbSyncStage", timeout=20000)
+            page.wait_for_function(
+                "['hdAbImgA','hdAbImgB'].every(id => { const el = document.getElementById(id); return el && el.complete && el.naturalWidth >= 1440; })",
+                timeout=20000,
+            )
+            _verify_synced_stage(page, "hdAbSyncStage", "hdAb", ["hdAbImgA", "hdAbImgB"])
+
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+    assert page_errors == [], f"Page errors: {page_errors}"

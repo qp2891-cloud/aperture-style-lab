@@ -368,12 +368,9 @@
     display: block;
     pointer-events: none;
     -webkit-user-drag: none;
-    transform-origin: 50% 35%;
+    transform-origin: 50% 32%;
     will-change: transform;
     transition: transform 0.14s ease-out;
-  }
-  .photo-slot.zoomed img {
-    object-fit: cover;
   }
   .photo-slot.panning img {
     transition: none;
@@ -985,7 +982,12 @@
   "use strict";
 
   const PRELOAD_AHEAD = 2;
-  const ZOOM_SCALE = 2.4;
+  const STYLE_ZOOM_SCALE = 2.4;
+  const HD_ZOOM_SCALE = 2.5;
+
+  function activeZoomScale() {
+    return state.track === "hd_policy" ? HD_ZOOM_SCALE : STYLE_ZOOM_SCALE;
+  }
 
   const state = {
     auth: { pin_enabled: false, pin_length: 4, authenticated: true, required: false },
@@ -1371,13 +1373,30 @@
   }
 
   function applyTransform() {
+    const z = activeZoomScale();
     const t = state.zoomed
-      ? `translate3d(${state.panX}px, ${state.panY}px, 0) scale(${ZOOM_SCALE})`
+      ? `translate3d(${state.panX.toFixed(1)}px, ${state.panY.toFixed(1)}px, 0) scale(${z})`
       : "translate3d(0, 0, 0) scale(1)";
     imgA.style.transform = t;
     imgB.style.transform = t;
     slotA.classList.toggle("zoomed", state.zoomed);
     slotB.classList.toggle("zoomed", state.zoomed);
+    stageWrap.dataset.zoom = state.zoomed ? z.toFixed(1) : "1.0";
+    stageWrap.dataset.panX = state.panX.toFixed(1);
+    stageWrap.dataset.panY = state.panY.toFixed(1);
+  }
+
+  function renderZoomButton() {
+    const isHd = state.track === "hd_policy";
+    btnZoom.classList.toggle("active", state.zoomed);
+    btnZoom.setAttribute("aria-pressed", String(state.zoomed));
+    if (isHd) {
+      btnZoom.textContent = state.zoomed ? "2.5× 해제 (1×)" : "1× / 2.5× 확대";
+    } else {
+      btnZoom.textContent = state.zoomed ? "1:1 해제" : "1:1 확대";
+    }
+    const hintText = isHd ? "2.5× 동기화 · 드래그 이동" : "1:1 · 드래그 이동";
+    document.querySelectorAll(".zoom-hint").forEach((el) => { el.textContent = hintText; });
   }
 
   function updateStageImages() {
@@ -1558,6 +1577,8 @@
     trackStyleBtn.setAttribute("aria-selected", String(track === "style"));
     trackHdBtn.classList.toggle("active", track === "hd_policy");
     trackHdBtn.setAttribute("aria-selected", String(track === "hd_policy"));
+    renderZoomButton();
+    applyTransform();
     haptic(10);
     loadFirstPair();
   }
@@ -1581,21 +1602,19 @@
     haptic(8);
   });
 
-  // --- 1:1 Zoom Toggle ---
+  // --- 1:1 / 2.5× Zoom Toggle (A/B Synced) ---
   btnZoom.addEventListener("click", () => {
     state.zoomed = !state.zoomed;
     if (!state.zoomed) {
       state.panX = 0;
       state.panY = 0;
     } else if (state.currentPair) {
-      // Preload crisp high-res zoom images
+      // Preload crisp 1440px high-res zoom images
       preloadImage(state.currentPair.a_zoom_url);
       preloadImage(state.currentPair.b_zoom_url);
       preloadImage(state.currentPair.orig_zoom_url);
     }
-    btnZoom.classList.toggle("active", state.zoomed);
-    btnZoom.setAttribute("aria-pressed", String(state.zoomed));
-    btnZoom.textContent = state.zoomed ? "1:1 해제" : "1:1 확대";
+    renderZoomButton();
     updateStageImages();
     haptic(8);
   });
@@ -1665,9 +1684,12 @@
       if (state.zoomed && moved && !longPressed) {
         slotA.classList.add("panning");
         slotB.classList.add("panning");
-        const maxPan = 180;
-        state.panX = Math.max(-maxPan, Math.min(maxPan, basePanX + dx));
-        state.panY = Math.max(-maxPan, Math.min(maxPan, basePanY + dy));
+        const rect = slotEl.getBoundingClientRect();
+        const z = activeZoomScale();
+        const maxPanX = Math.max(180, Math.round((rect.width * (z - 1)) * 0.55));
+        const maxPanY = Math.max(180, Math.round((rect.height * (z - 1)) * 0.55));
+        state.panX = Math.max(-maxPanX, Math.min(maxPanX, basePanX + dx));
+        state.panY = Math.max(-maxPanY, Math.min(maxPanY, basePanY + dy));
         applyTransform();
       }
     });
@@ -1834,11 +1856,13 @@
       trackHdBtn.setAttribute("aria-selected", "true");
     }
     renderViewMode();
+    renderZoomButton();
     await loadFirstPair();
   }
 
   async function init() {
     renderViewMode();
+    renderZoomButton();
     try {
       const auth = await fetch("/api/auth/status", { credentials: "same-origin" }).then((r) => r.json());
       state.auth = auth;

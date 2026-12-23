@@ -542,10 +542,10 @@ def test_mobile_ui_playwright_390x844_e2e(tmp_path: Path) -> None:
             page.click("#btnViewMode")
             assert page.get_attribute("#stageWrap", "data-view") == "split"
 
-            # 4) 1:1 Face/Detail Zoom toggle
+            # 4) 1:1 Face/Detail Zoom toggle (1440px high-res)
             page.click("#btnZoom")
             assert "zoomed" in (page.get_attribute("#slotA", "class") or "")
-            assert "max_side=1200" in (page.get_attribute("#imgA", "src") or "")
+            assert "max_side=1440" in (page.get_attribute("#imgA", "src") or "")
             page.click("#btnZoom")
             assert "zoomed" not in (page.get_attribute("#slotA", "class") or "")
 
@@ -577,11 +577,34 @@ def test_mobile_ui_playwright_390x844_e2e(tmp_path: Path) -> None:
                 timeout=12000,
             )
 
-            # 7) Switch track to HD 화질 & test settings sheet threshold change
+            # 7) Switch track to HD 화질, verify 1×/2.5× synced zoom & pan at 1440px, and test settings sheet
             page.click("#trackHdBtn")
             page.wait_for_selector("#stageOverlay", state="hidden", timeout=15000)
             page.wait_for_function("document.getElementById('imgA').naturalWidth > 0", timeout=15000)
             assert page.text_content("#versionBadge") == "v1"
+            assert "1× / 2.5×" in (page.text_content("#btnZoom") or "")
+
+            page.click("#btnZoom")
+            assert page.get_attribute("#stageWrap", "data-zoom") == "2.5"
+            assert "max_side=1440" in (page.get_attribute("#imgA", "src") or "")
+            assert "max_side=1440" in (page.get_attribute("#imgB", "src") or "")
+            # Drag on slot A -> verify slot A and slot B pan identically in sync
+            page.locator("#slotA").dispatch_event("pointerdown", {"clientX": 180, "clientY": 240, "pointerId": 5})
+            page.locator("#slotA").dispatch_event("pointermove", {"clientX": 225, "clientY": 280, "pointerId": 5})
+            page.locator("#slotA").dispatch_event("pointerup", {"clientX": 225, "clientY": 280, "pointerId": 5})
+            sync_hd = page.evaluate(
+                """() => ({
+                    tA: document.getElementById('imgA').style.transform,
+                    tB: document.getElementById('imgB').style.transform,
+                    panX: Number(document.getElementById('stageWrap').dataset.panX),
+                    panY: Number(document.getElementById('stageWrap').dataset.panY),
+                })"""
+            )
+            assert sync_hd["tA"] == sync_hd["tB"]
+            assert "scale(2.5)" in sync_hd["tA"]
+            assert abs(sync_hd["panX"] - 45.0) < 2.0 and abs(sync_hd["panY"] - 40.0) < 2.0
+            page.click("#btnZoom")
+            assert page.get_attribute("#stageWrap", "data-zoom") == "1.0"
 
             page.click("#gaugeBtn")
             page.wait_for_selector("#settingsBackdrop:not([hidden])", timeout=5000)
