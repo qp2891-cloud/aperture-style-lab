@@ -22,13 +22,14 @@ import numpy as np
 import torch
 from PIL import Image
 
-from ..config import CONTRACTS_DIR, REFERENCE_JS_EXTRACTOR_PATH
+from ..config import CONTRACTS_DIR, REFERENCE_JS_EXTRACTOR_PATH, REFERENCE_JS_HD_EXTRACTOR_PATH
 from ..features.extractor import (
     FEATURE_HEIGHT,
     FEATURE_WIDTH,
     compute_heuristic_base,
     extract_features_from_rgb_u8,
 )
+from ..hd.features import compute_baseline_hd_policy, extract_hd_features_from_rgb_u8
 from .aperture_torch import ApertureTorchRenderer
 
 REFERENCE_JS_RENDERER_PATH = CONTRACTS_DIR / "reference_tone_renderer.js"
@@ -176,20 +177,53 @@ def _compute_psnr_u8(a: np.ndarray, b: np.ndarray) -> float:
     return float(10.0 * math.log10((255.0 * 255.0) / mse))
 
 
+def _generate_hd_multipatch_sample(w: int = 768, h: int = 512) -> dict[str, Any]:
+    """Generate a deterministic 768x512 synthetic portrait to exercise multi-patch HD diagnostics."""
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    nx = xx / max(1, w - 1)
+    ny = yy / max(1, h - 1)
+    rng = np.random.default_rng(2026)
+
+    arr = np.zeros((h, w, 3), dtype=np.float64)
+    # Dark concert-like backdrop with subtle gradient
+    arr[:, :, 0] = 22.0 + 35.0 * (1.0 - ny)
+    arr[:, :, 1] = 26.0 + 30.0 * (1.0 - ny)
+    arr[:, :, 2] = 44.0 + 48.0 * ny
+    # Warm skin ellipse centered inside faceBox [260, 110, 500, 350]
+    face = np.hypot((xx - 380.0) / 96.0, (yy - 230.0) / 112.0) <= 1.0
+    arr[face, 0] = 196.0
+    arr[face, 1] = 152.0
+    arr[face, 2] = 128.0
+    # Add deterministic sensor noise (high-ISO) and sharp edge detail
+    arr += rng.normal(0.0, 5.5, size=(h, w, 3))
+    stripe = (((xx.astype(int) // 8) % 2) == 0) & (nx > 0.72) & (ny > 0.25) & (ny < 0.75)
+    arr[stripe] += 42.0
+    img = np.clip(np.floor(arr + 0.5), 0, 255).astype(np.uint8)
+    return {
+        "name": "golden_hd_multipatch_768x512",
+        "image_u8": img,
+        "iso": 3200,
+        "face_box": [260, 110, 500, 350],
+    }
+
+
 def run_golden_verification(
     feature_err_limit: float = 1e-4,
     tone_mae_limit: float = 0.5,
     full_mae_limit: float = 1.0,
     smooth_full_mae_limit: float = 1.5,
+    hd_feature_err_limit: float = 1e-4,
 ) -> dict[str, Any]:
-    """Run unified Gate 1 (68D feature parity) and Gate 2 (3-sample renderer parity)."""
+    """Run unified Gate 1 (68D features), Gate 2 (3-sample renderer), and Gate 3 (36D HD diagnostics)."""
     node = shutil.which("node")
     if not node:
         raise RuntimeError("Node.js is required for JS <-> Python golden verification.")
 
     samples = generate_golden_samples()
+    hd_mp = _generate_hd_multipatch_sample()
     feature_results: list[dict[str, Any]] = []
     renderer_results: list[dict[str, Any]] = []
+    hd_feature_results: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -235,12 +269,44 @@ def run_golden_verification(
             s["_tone_out"] = tone_out
             s["_full_out"] = full_out
 
+        # Gate 3 multi-patch RGBA sample
+        mp_u8 = hd_mp["image_u8"]
+        mh, mw, _ = mp_u8.shape
+        mp_rgba = np.empty((mh, mw, 4), dtype=np.uint8)
+        mp_rgba[:, :, :3] = mp_u8
+        mp_rgba[:, :, 3] = 255
+        mp_path = tmp_dir / f"{hd_mp['name']}.rgba"
+        mp_path.write_bytes(mp_rgba.tobytes())
+
+        hd_js_specs = [
+            {
+                "name": s["name"],
+                "w": int(s["image_u8"].shape[1]),
+                "h": int(s["image_u8"].shape[0]),
+                "in_path": str(tmp_dir / f"{s['name']}_full.rgba"),
+                "iso": 0,
+                "faceBox": None,
+            }
+            for s in samples
+        ] + [
+            {
+                "name": hd_mp["name"],
+                "w": mw,
+                "h": mh,
+                "in_path": str(mp_path),
+                "iso": hd_mp["iso"],
+                "faceBox": hd_mp["face_box"],
+            }
+        ]
+
         driver = f"""
 const fs = require('fs');
 const feat = require({json.dumps(str(REFERENCE_JS_EXTRACTOR_PATH))});
 const rend = require({json.dumps(str(REFERENCE_JS_RENDERER_PATH))});
+const hdFeat = require({json.dumps(str(REFERENCE_JS_HD_EXTRACTOR_PATH))});
 const specs = {json.dumps(js_specs)};
-const summary = {{}};
+const hdSpecs = {json.dumps(hd_js_specs)};
+const summary = {{ styles: {{}}, hd: {{}} }};
 for (const sp of specs) {{
   const fBuf = fs.readFileSync(sp.feat_path);
   const fRgba = new Uint8Array(fBuf.buffer, fBuf.byteOffset, fBuf.byteLength);
@@ -253,12 +319,22 @@ for (const sp of specs) {{
   const fullRgba = rend.renderFull(iRgba, sp.w, sp.h, sp.sliders, true);
   fs.writeFileSync(sp.tone_out, Buffer.from(toneRgba.buffer, toneRgba.byteOffset, toneRgba.byteLength));
   fs.writeFileSync(sp.full_out, Buffer.from(fullRgba.buffer, fullRgba.byteOffset, fullRgba.byteLength));
-  summary[sp.name] = {{ features, heuristic }};
+  summary.styles[sp.name] = {{ features, heuristic }};
+}}
+for (const hs of hdSpecs) {{
+  const hBuf = fs.readFileSync(hs.in_path);
+  const hRgba = new Uint8Array(hBuf.buffer, hBuf.byteOffset, hBuf.byteLength);
+  const opts = {{ iso: hs.iso, faceBox: hs.faceBox }};
+  const hdFeatures = Array.from(hdFeat.extractHdFeaturesFromRGBA(hRgba, hs.w, hs.h, opts));
+  const hdBaseline = hdFeat.computeBaselineHdPolicy(hRgba, hs.w, hs.h, opts);
+  summary.hd[hs.name] = {{ hdFeatures, hdBaseline }};
 }}
 process.stdout.write(JSON.stringify(summary));
 """
         proc = subprocess.run([node, "-e", driver], capture_output=True, text=True, check=True)
-        js_summary = json.loads(proc.stdout)
+        raw_out = json.loads(proc.stdout)
+        js_summary = raw_out["styles"]
+        js_hd = raw_out["hd"]
 
         renderers = {
             "core13": ApertureTorchRenderer(profile="core13"),
@@ -329,11 +405,42 @@ process.stdout.write(JSON.stringify(summary));
                 }
             )
 
+        # Gate 3: 36D HD Diagnostics feature parity + exact baseline policy match
+        hd_cases = [
+            {"name": s["name"], "image_u8": s["image_u8"], "iso": 0, "face_box": None}
+            for s in samples
+        ] + [hd_mp]
+        for hc in hd_cases:
+            hname = hc["name"]
+            py_hdf = extract_hd_features_from_rgb_u8(
+                hc["image_u8"], iso=hc["iso"], face_box=hc["face_box"]
+            )
+            js_hdf = np.asarray(js_hd[hname]["hdFeatures"], dtype=np.float32)
+            hd_err = float(np.max(np.abs(py_hdf - js_hdf)))
+            py_pol = compute_baseline_hd_policy(
+                hc["image_u8"], profile=None, iso=hc["iso"], face_box=hc["face_box"]
+            )
+            js_pol = {k: float(v) for k, v in js_hd[hname]["hdBaseline"].items()}
+            pol_match = py_pol == js_pol
+            hd_feature_results.append(
+                {
+                    "name": hname,
+                    "max_abs_err": hd_err,
+                    "baseline_policy_match": pol_match,
+                    "passed": bool(hd_err < hd_feature_err_limit and pol_match),
+                }
+            )
+
     max_feature_err = max(r["max_abs_err"] for r in feature_results)
+    max_hd_feature_err = max(r["max_abs_err"] for r in hd_feature_results)
     max_tone_mae = max(r["tone_mae_u8"] for r in renderer_results)
     max_full_mae = max(r["full_mae_u8"] for r in renderer_results)
     max_smooth_mae = max(r["smooth_full_mae_u8"] for r in renderer_results)
-    passed = all(r["passed"] for r in feature_results) and all(r["passed"] for r in renderer_results)
+    passed = (
+        all(r["passed"] for r in feature_results)
+        and all(r["passed"] for r in renderer_results)
+        and all(r["passed"] for r in hd_feature_results)
+    )
 
     return {
         "passed": passed,
@@ -342,11 +449,14 @@ process.stdout.write(JSON.stringify(summary));
             "tone_mae_u8": tone_mae_limit,
             "full_mae_u8": full_mae_limit,
             "smooth_full_mae_u8": smooth_full_mae_limit,
+            "hd_feature_max_abs_err": hd_feature_err_limit,
         },
         "max_feature_err": max_feature_err,
+        "max_hd_feature_err": max_hd_feature_err,
         "max_tone_mae_u8": max_tone_mae,
         "max_full_mae_u8": max_full_mae,
         "max_smooth_full_mae_u8": max_smooth_mae,
         "feature_parity": feature_results,
         "renderer_parity": renderer_results,
+        "hd_feature_parity": hd_feature_results,
     }

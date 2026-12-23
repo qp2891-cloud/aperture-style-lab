@@ -6,9 +6,16 @@
     2. Creates a local .venv virtual environment.
     3. Installs PyTorch with CUDA 12.8 (cu128) for RTX 50-series sm_120 compatibility.
     4. Installs aperture-style-lab with optional image format codecs (HEIC/RAW/EXIF),
-       ONNX export/runtime packages, and test tools.
-    5. Runs a CUDA + sm_120 tensor smoke test.
+       ONNX export/runtime packages, optional lpips perceptual loss (-WithLpips), and test tools.
+    5. Runs a CUDA + sm_120 + perceptual backend smoke test.
+.PARAMETER WithLpips
+    Optionally install lpips for Track 2-B perceptual loss. If omitted, built-in
+    zero-download Multi-Scale Frequency + SSIM + Skin Micro-Texture loss is used automatically.
 #>
+
+param(
+    [switch]$WithLpips
+)
 
 $ErrorActionPreference = "Stop"
 
@@ -55,9 +62,15 @@ $venvPip = Join-Path $projectRoot ".venv\Scripts\pip.exe"
 Write-Host "`n[4/5] Installing PyTorch (CUDA 12.8 / cu128) & dependencies..." -ForegroundColor Yellow
 & $venvPip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 & $venvPip install -e ".[formats,dev]" onnx onnxruntime onnxscript
+if ($WithLpips) {
+    Write-Host "Installing optional lpips for Track 2-B perceptual loss..." -ForegroundColor Yellow
+    & $venvPip install lpips
+} else {
+    Write-Host "Skipping optional lpips (re-run with -WithLpips to install). Built-in Frequency+SSIM+Skin perceptual loss or torchvision VGG16 will be used automatically." -ForegroundColor DarkGray
+}
 
-# 5. Smoke test CUDA + sm_120 + format capabilities
-Write-Host "`n[5/5] Running CUDA sm_120 & format capability smoke test..." -ForegroundColor Yellow
+# 5. Smoke test CUDA + sm_120 + format capabilities + perceptual backend
+Write-Host "`n[5/5] Running CUDA sm_120, format & perceptual backend smoke test..." -ForegroundColor Yellow
 $smokeCode = @'
 import sys
 import torch
@@ -75,7 +88,9 @@ else:
     print("WARNING: CUDA is NOT available. Check NVIDIA driver & cu128 wheel install.")
 
 from aperture_style_lab.io.image_loader import get_format_capabilities
+from aperture_style_lab.hd.losses import detect_perceptual_backend
 print("Image format capabilities:", get_format_capabilities())
+print("Track 2-B perceptual backend:", detect_perceptual_backend())
 '@
 & $venvPy -c $smokeCode
 

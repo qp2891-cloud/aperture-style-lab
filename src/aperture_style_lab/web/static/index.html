@@ -703,6 +703,7 @@
     <button type="button" class="step-pill active" id="tabStep1" data-tab="step1">Step 1 · 데이터셋 구축·검수</button>
     <button type="button" class="step-pill" id="tabStep2" data-tab="step2">Step 2 · 미분가능 렌더러·역추정</button>
     <button type="button" class="step-pill" id="tabStep3" data-tab="step3">Step 3 · 학습·ONNX·A/B 평가</button>
+    <button type="button" class="step-pill" id="tabStep4" data-tab="step4">Step 4 · Track 2 HD 강화</button>
   </nav>
   <div class="meta-badges" id="sysBadges">
     <span class="sys-badge">환경 확인 중…</span>
@@ -936,6 +937,129 @@
       <div id="dpoResultBox" style="margin-top:10px;font-size:12px;color:var(--muted);"></div>
     </section>
   </div><!-- /viewStep3 -->
+
+  <div id="viewStep4" hidden>
+    <section class="card-panel" style="padding:12px 16px;">
+      <div class="panel-title-row" style="margin-bottom:0;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="step-pill active" id="subTabHd2A">2-A · HD 정책 모델 (&lt;100KB)</button>
+          <button type="button" class="step-pill" id="subTabHd2B">2-B · HD 픽셀 모델 파인튜너 (FP16)</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span id="hdDsBadge" class="sys-badge">데이터셋 미선택</span>
+          <span id="hdBackendBadge" class="sys-badge">지각 손실 확인 중…</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Sub-tab 2-A: HD Policy Model -->
+    <div id="hdView2A">
+      <section class="card-panel">
+        <div class="panel-title-row">
+          <h2>🎯 Track 2-A · HD 파라미터·블렌딩 정책 모델 (36D <code>aw_hd_diag_v1</code> → FP32 ONNX)</h2>
+          <span id="hdPolicyJobBadge" class="badge">대기</span>
+        </div>
+        <div class="scan-grid" style="grid-template-columns: 180px 130px 100px 100px auto;">
+          <label class="fld">정책 모델명
+            <input id="hdPolicyNameIn" value="my_hd_policy" />
+          </label>
+          <label class="fld">프로필
+            <select id="hdPolicyProfileIn">
+              <option value="hd_core9" selected>hd_core9 (기본)</option>
+              <option value="hd_full15">hd_full15 (확장)</option>
+            </select>
+          </label>
+          <label class="fld">Epochs
+            <input id="hdPolicyEpochsIn" type="number" min="10" max="2000" value="160" />
+          </label>
+          <label class="fld">Hidden
+            <input id="hdPolicyHiddenIn" type="number" min="16" max="96" value="64" />
+          </label>
+          <div style="display:flex;gap:8px;align-items:end;">
+            <button type="button" class="btn-accent" id="hdPolicyTrainBtn">정책 학습·ONNX 내보내기</button>
+          </div>
+        </div>
+        <div id="hdPolicyMetricsBox" style="margin-top:12px;font-size:12px;color:var(--muted);">
+          확정 쌍 화질 변화량(노이즈·선명도·피부결) + <code>diagnostics.js</code> 기준 정책으로 &lt;100KB FP32 ONNX를 생성합니다.
+        </div>
+      </section>
+
+      <section class="card-panel">
+        <div class="panel-title-row">
+          <h2>⚖️ HD 파라미터 A/B 선호도 평가 &amp; Cauchy DPO (<code>hd_feedback_logs.jsonl</code>)</h2>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span id="hdFbBadge" class="sys-badge">피드백 0건</span>
+            <button type="button" class="sm" id="hdAbSampleBtn">새 HD A/B 뽑기</button>
+            <button type="button" class="btn-ok sm" id="hdDpoTuneBtn">HD DPO 튜닝 실행</button>
+          </div>
+        </div>
+        <div id="hdAbStageBox" class="empty-state" style="padding:24px 16px;">
+          <h3>학습된 HD 정책 모델로 A/B 비교를 시작하세요</h3>
+          <p>정책 모델 학습 후 <b>새 HD A/B 뽑기</b>를 눌러 현재 정책(A)과 탐색 변형(B)을 비교 투표하세요.</p>
+        </div>
+        <div id="hdDpoResultBox" style="margin-top:10px;font-size:12px;color:var(--muted);"></div>
+      </section>
+    </div><!-- /hdView2A -->
+
+    <!-- Sub-tab 2-B: HD Pixel Model Fine-Tuner -->
+    <div id="hdView2B" hidden>
+      <section class="card-panel">
+        <div class="panel-title-row">
+          <h2>✨ Track 2-B · 경량 HD 픽셀 모델 파인튜너 (WebGPU-FP16 안전 ONNX)</h2>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span id="hdGtPoolBadge" class="sys-badge">GT 풀 미확인</span>
+            <span id="hdPixelJobBadge" class="badge">대기</span>
+          </div>
+        </div>
+        <div class="scan-grid" style="grid-template-columns: 160px 150px 120px 90px 90px 95px auto;">
+          <label class="fld">HD 모델명
+            <input id="hdPixelNameIn" value="my_hd_nafnet" />
+          </label>
+          <label class="fld">아키텍처
+            <select id="hdPixelArchIn">
+              <option value="nafnet_lite_1x" selected>nafnet_lite_1x (1× 복원)</option>
+              <option value="span_lite_2x">span_lite_2x (2× SR)</option>
+            </select>
+          </label>
+          <label class="fld">열화 강도
+            <select id="hdPixelPresetIn">
+              <option value="light">light (경량 ISO)</option>
+              <option value="medium" selected>medium (표준)</option>
+              <option value="heavy">heavy (고ISO/압축)</option>
+            </select>
+          </label>
+          <label class="fld">Steps
+            <input id="hdPixelStepsIn" type="number" min="1" max="5000" value="40" />
+          </label>
+          <label class="fld">Patch
+            <input id="hdPixelPatchIn" type="number" min="64" max="384" step="16" value="128" />
+          </label>
+          <label class="fld">실제쌍 비중
+            <input id="hdPixelRealRatioIn" type="number" min="0" max="0.5" step="0.05" value="0.0" />
+          </label>
+          <div style="display:flex;gap:8px;align-items:end;">
+            <button type="button" class="sm" id="hdPixelPreviewBtn">3분할 미리보기</button>
+            <button type="button" class="btn-accent" id="hdPixelTrainBtn">파인튜닝·FP16 내보내기</button>
+          </div>
+        </div>
+        <div id="hdPixelPreviewBox" class="empty-state" style="margin-top:14px;padding:20px 14px;">
+          <h3>GT 원본 / 합성 열화 / 모델 복원 3분할 미리보기</h3>
+          <p><b>3분할 미리보기</b>를 눌러 Synthetic Degradation(블러 + 고ISO 노이즈 + JPEG) 및 복원 결과를 확인하세요.</p>
+        </div>
+      </section>
+
+      <section class="card-panel">
+        <div class="panel-title-row">
+          <h2>🛡️ 4단계 브라우저 호환성 검증 리포트 &amp; Track 2 내보내기 목록</h2>
+          <button type="button" class="sm" id="hdRefreshExportsBtn">목록 새로고침</button>
+        </div>
+        <div id="hdVerifyCard" style="font-size:12px;color:var(--muted);margin-bottom:12px;">
+          파인튜닝 완료 시 Gate 1(FP32 I/O + 동적 H/W) · Gate 2(극단 타일 Zero-NaN) · Gate 3(FP32↔FP16 PSNR) · Gate 4(Hann 타일 이음새) 결과가 표시됩니다.
+        </div>
+        <div id="hdExportsListBox" style="font-size:12px;color:var(--muted);"></div>
+      </section>
+    </div><!-- /hdView2B -->
+  </div><!-- /viewStep4 -->
 </main>
 
 <!-- Before/After Split Comparison Modal -->
@@ -1515,9 +1639,11 @@
     $('viewStep1').hidden = tab !== 'step1';
     $('viewStep2').hidden = tab !== 'step2';
     $('viewStep3').hidden = tab !== 'step3';
+    $('viewStep4').hidden = tab !== 'step4';
     $('tabStep1').classList.toggle('active', tab === 'step1');
     $('tabStep2').classList.toggle('active', tab === 'step2');
     $('tabStep3').classList.toggle('active', tab === 'step3');
+    $('tabStep4').classList.toggle('active', tab === 'step4');
     if (tab === 'step2') {
       syncStep2DatasetBadge();
       if (state.dataset) refreshFitStatus();
@@ -1527,6 +1653,15 @@
       if (state.dataset) {
         refreshTrainStatus();
         refreshFeedbackSummary();
+      }
+    } else if (tab === 'step4') {
+      syncStep4Badges();
+      refreshHdExports();
+      if (state.dataset) {
+        refreshHdPolicyStatus();
+        refreshHdFeedback();
+        refreshHdGtPool();
+        refreshHdPixelStatus();
       }
     }
   }
@@ -1551,6 +1686,7 @@
   $('tabStep1').addEventListener('click', () => switchTab('step1'));
   $('tabStep2').addEventListener('click', () => switchTab('step2'));
   $('tabStep3').addEventListener('click', () => switchTab('step3'));
+  $('tabStep4').addEventListener('click', () => switchTab('step4'));
   $('fitProfileIn').addEventListener('change', () => { if (state.dataset) refreshFitStatus(); });
 
   $('gvRunBtn').addEventListener('click', async () => {
@@ -2048,6 +2184,373 @@
     else if (k === '2') submitAbVote('b');
     else if (k === 't') submitAbVote('tie');
   });
+
+  // --- Step 4: Track 2 HD Quality Enhancement ---
+  let hdPolicyPoll = null;
+  let hdPixelPoll = null;
+  let currentHdAbSample = null;
+  let hdSubTab = '2a';
+
+  function switchHdSubTab(sub) {
+    hdSubTab = sub;
+    $('hdView2A').hidden = sub !== '2a';
+    $('hdView2B').hidden = sub !== '2b';
+    $('subTabHd2A').classList.toggle('active', sub === '2a');
+    $('subTabHd2B').classList.toggle('active', sub === '2b');
+    if (sub === '2b' && state.dataset) {
+      refreshHdGtPool();
+      refreshHdPixelStatus();
+    }
+  }
+  $('subTabHd2A').addEventListener('click', () => switchHdSubTab('2a'));
+  $('subTabHd2B').addEventListener('click', () => switchHdSubTab('2b'));
+
+  async function syncStep4Badges() {
+    if (!state.dataset) {
+      $('hdDsBadge').textContent = '데이터셋 미선택';
+    } else {
+      $('hdDsBadge').textContent = `${state.dataset.name} · ${$('hdPolicyProfileIn').value}`;
+    }
+    try {
+      const info = await api('/api/system/info');
+      const pb = info.hd_perceptual_backend || {};
+      $('hdBackendBadge').textContent = `Perceptual: ${pb.active || 'builtin_freq_ssim'}`;
+    } catch (_) {}
+  }
+
+  $('hdPolicyProfileIn').addEventListener('change', () => {
+    syncStep4Badges();
+    if (state.dataset) {
+      refreshHdPolicyStatus();
+      refreshHdFeedback();
+    }
+  });
+  $('hdPixelArchIn').addEventListener('change', () => {
+    const arch = $('hdPixelArchIn').value;
+    if (arch === 'span_lite_2x' && $('hdPixelNameIn').value === 'my_hd_nafnet') {
+      $('hdPixelNameIn').value = 'my_hd_span2x';
+    } else if (arch === 'nafnet_lite_1x' && $('hdPixelNameIn').value === 'my_hd_span2x') {
+      $('hdPixelNameIn').value = 'my_hd_nafnet';
+    }
+  });
+
+  function renderHdPolicyReport(report) {
+    if (!report) return;
+    const m = report.metrics || {};
+    const exp = report.export || {};
+    $('hdPolicyMetricsBox').innerHTML = `
+      <span class="badge b-confirmed">완료</span>
+      확정 쌍 <b>${esc(m.paired_count ?? 0)}</b> · Prior <b>${esc(m.prior_count ?? 0)}</b> ·
+      Val MAE <b>${esc(m.val_mae ?? '-')}</b> ·
+      ONNX <b>${esc(exp.size_kb ?? m.model_size_kb ?? '-')} KB</b> (ORT 오차 ${Number(exp.ort_max_abs_err ?? m.ort_max_abs_err ?? 0).toExponential(2)}) ·
+      DPO 라운드 <b>#${esc(m.preference_rounds ?? 0)}</b>
+    `;
+  }
+
+  async function refreshHdPolicyStatus() {
+    if (!state.dataset) return;
+    const pol = encodeURIComponent($('hdPolicyNameIn').value.trim() || 'my_hd_policy');
+    const prof = encodeURIComponent($('hdPolicyProfileIn').value);
+    try {
+      const data = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/status?policy_name=${pol}&profile=${prof}`);
+      const job = data.job;
+      if (job) {
+        $('hdPolicyJobBadge').textContent = `${job.status} (${job.current}/${job.total})`;
+        $('hdPolicyJobBadge').className = 'badge ' + (job.status === 'completed' ? 'b-confirmed' : job.status === 'failed' ? 'b-rejected' : 'b-review');
+        if (job.status === 'running' && !hdPolicyPoll) {
+          hdPolicyPoll = setInterval(refreshHdPolicyStatus, 1200);
+        } else if (job.status !== 'running' && hdPolicyPoll) {
+          clearInterval(hdPolicyPoll);
+          hdPolicyPoll = null;
+          refreshHdExports();
+        }
+      }
+      if (data.report) renderHdPolicyReport(data.report);
+    } catch (_) {}
+  }
+
+  $('hdPolicyTrainBtn').addEventListener('click', async () => {
+    if (!state.dataset) { toast('먼저 Step 1에서 데이터셋을 선택하세요.', 3000); return; }
+    const btn = $('hdPolicyTrainBtn');
+    btn.disabled = true;
+    try {
+      await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/train`, {
+        method: 'POST',
+        body: JSON.stringify({
+          policy_name: $('hdPolicyNameIn').value.trim() || 'my_hd_policy',
+          profile: $('hdPolicyProfileIn').value,
+          epochs: Number($('hdPolicyEpochsIn').value) || 160,
+          hidden_dim: Number($('hdPolicyHiddenIn').value) || 64,
+        }),
+      });
+      toast('Track 2-A HD 정책 모델 학습 시작!');
+      if (hdPolicyPoll) clearInterval(hdPolicyPoll);
+      hdPolicyPoll = setInterval(refreshHdPolicyStatus, 1000);
+      refreshHdPolicyStatus();
+    } catch (err) {
+      toast('HD 정책 학습 시작 실패: ' + err.message, 4000);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function refreshHdFeedback() {
+    if (!state.dataset) return;
+    const pol = encodeURIComponent($('hdPolicyNameIn').value.trim() || 'my_hd_policy');
+    const prof = encodeURIComponent($('hdPolicyProfileIn').value);
+    try {
+      const s = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/feedback?policy_name=${pol}&profile=${prof}`);
+      $('hdFbBadge').textContent = `피드백 ${s.total ?? 0}건 (A ${s.a_wins ?? 0} / B ${s.b_wins ?? 0})`;
+    } catch (_) {}
+  }
+
+  async function fetchHdAbPreviewBlob(photoPath, params) {
+    const resp = await fetch(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/ab/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ photo_path: photoPath, params, max_side: 440 }),
+    });
+    if (!resp.ok) throw new Error('HD 미리보기 렌더링 실패');
+    return URL.createObjectURL(await resp.blob());
+  }
+
+  $('hdAbSampleBtn').addEventListener('click', async () => {
+    if (!state.dataset) { toast('먼저 데이터셋을 선택하세요.', 3000); return; }
+    const box = $('hdAbStageBox');
+    box.innerHTML = '<p style="color:var(--muted);">HD A/B 후보 생성 중…</p>';
+    try {
+      const sample = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/ab/sample`, {
+        method: 'POST',
+        body: JSON.stringify({
+          policy_name: $('hdPolicyNameIn').value.trim() || 'my_hd_policy',
+          profile: $('hdPolicyProfileIn').value,
+        }),
+      });
+      currentHdAbSample = sample;
+      const [urlA, urlB] = await Promise.all([
+        fetchHdAbPreviewBlob(sample.photo_path, sample.candidate_a),
+        fetchHdAbPreviewBlob(sample.photo_path, sample.candidate_b),
+      ]);
+      const pFmt = (obj) => Object.entries(obj).map(([k, v]) => `${esc(k)}=<b>${esc(v)}</b>`).join(' · ');
+      box.className = '';
+      box.style.padding = '8px 0';
+      box.innerHTML = `
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+          <div style="background:var(--panel-2);padding:10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
+              <b>후보 A · 현재 정책</b>
+              <button type="button" class="sm btn-accent" id="hdVoteABtn">A 선택</button>
+            </div>
+            <img src="${urlA}" style="width:100%;border-radius:6px;max-height:300px;object-fit:contain;background:#0d0f14;" />
+            <div style="font-size:11px;color:var(--muted);margin-top:6px;">${pFmt(sample.candidate_a)}</div>
+          </div>
+          <div style="background:var(--panel-2);padding:10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
+              <b>후보 B · ${esc(sample.candidate_b_label)}</b>
+              <button type="button" class="sm btn-accent" id="hdVoteBBtn">B 선택</button>
+            </div>
+            <img src="${urlB}" style="width:100%;border-radius:6px;max-height:300px;object-fit:contain;background:#0d0f14;" />
+            <div style="font-size:11px;color:var(--muted);margin-top:6px;">${pFmt(sample.candidate_b)}</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:center;margin-top:10px;">
+          <button type="button" class="sm" id="hdVoteTieBtn">비슷함 (Tie)</button>
+          <button type="button" class="sm" id="hdVoteSkipBtn">건너뛰기 (Skip)</button>
+        </div>
+      `;
+      $('hdVoteABtn').addEventListener('click', () => submitHdAbVote('a'));
+      $('hdVoteBBtn').addEventListener('click', () => submitHdAbVote('b'));
+      $('hdVoteTieBtn').addEventListener('click', () => submitHdAbVote('tie'));
+      $('hdVoteSkipBtn').addEventListener('click', () => submitHdAbVote('skip'));
+    } catch (err) {
+      box.innerHTML = `<p style="color:var(--red);">오류: ${esc(err.message)}</p>`;
+    }
+  });
+
+  async function submitHdAbVote(winner) {
+    if (!currentHdAbSample || !state.dataset) return;
+    const s = currentHdAbSample;
+    try {
+      const res = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/feedback`, {
+        method: 'POST',
+        body: JSON.stringify({
+          policy_name: s.policy_name,
+          profile: s.profile,
+          model_version: s.model_version,
+          photo_id: s.photo_id,
+          photo_path: s.photo_path,
+          feature_36d: s.feature_36d,
+          candidate_a: s.candidate_a,
+          candidate_b: s.candidate_b,
+          candidate_a_label: s.candidate_a_label,
+          candidate_b_label: s.candidate_b_label,
+          winner,
+        }),
+      });
+      $('hdFbBadge').textContent = `피드백 ${res.summary.total}건 (A ${res.summary.a_wins} / B ${res.summary.b_wins})`;
+      toast(`HD 피드백 기록됨: ${winner.toUpperCase()}`);
+      $('hdAbSampleBtn').click();
+    } catch (err) {
+      toast('피드백 저장 실패: ' + err.message, 3500);
+    }
+  }
+
+  $('hdDpoTuneBtn').addEventListener('click', async () => {
+    if (!state.dataset) { toast('먼저 데이터셋을 선택하세요.', 3000); return; }
+    const btn = $('hdDpoTuneBtn');
+    btn.disabled = true;
+    btn.textContent = 'DPO 튜닝 중…';
+    try {
+      const res = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/tune-dpo`, {
+        method: 'POST',
+        body: JSON.stringify({
+          policy_name: $('hdPolicyNameIn').value.trim() || 'my_hd_policy',
+          profile: $('hdPolicyProfileIn').value,
+          steps: 60,
+        }),
+      });
+      $('hdDpoResultBox').innerHTML = `
+        <span class="badge b-confirmed">HD DPO #${esc(res.preference_rounds)} 완료</span>
+        선호 일치율 <b>${(res.win_acc_before * 100).toFixed(1)}% → ${(res.win_acc_after * 100).toFixed(1)}%</b> ·
+        거리 ${esc(res.mean_dist_to_winner_before)} → ${esc(res.mean_dist_to_winner_after)} ·
+        ONNX ${esc(res.size_kb)} KB
+      `;
+      refreshHdPolicyStatus();
+      refreshHdExports();
+      toast('HD 정책 Cauchy DPO 미세조정 완료!');
+    } catch (err) {
+      $('hdDpoResultBox').textContent = 'HD DPO 실패: ' + err.message;
+      toast('HD DPO 실패: ' + err.message, 4000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'HD DPO 튜닝 실행';
+    }
+  });
+
+  async function refreshHdGtPool() {
+    if (!state.dataset) return;
+    try {
+      const p = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/gt-pool`);
+      $('hdGtPoolBadge').textContent = `GT 선별 ${p.accepted_count}/${p.total_scanned}장${p.fallback_used ? ' (폴백)' : ''}`;
+    } catch (_) {}
+  }
+
+  $('hdPixelPreviewBtn').addEventListener('click', async () => {
+    if (!state.dataset) { toast('먼저 데이터셋을 선택하세요.', 3000); return; }
+    const box = $('hdPixelPreviewBox');
+    box.innerHTML = '<p style="color:var(--muted);">3분할 미리보기 생성 중…</p>';
+    try {
+      const res = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/preview`, {
+        method: 'POST',
+        body: JSON.stringify({
+          arch: $('hdPixelArchIn').value,
+          preset: $('hdPixelPresetIn').value,
+          crop_size: 192,
+          hd_model_name: $('hdPixelNameIn').value.trim() || null,
+        }),
+      });
+      box.className = '';
+      box.style.marginTop = '14px';
+      box.innerHTML = `
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          <b>${esc(res.filename)}</b> · 소스: <code>${esc(res.source)}</code> · 배율 ${esc(res.scale)}× ·
+          열화 PSNR <b>${esc(res.degraded_psnr_db)} dB</b> → 복원 PSNR <b>${esc(res.restored_psnr_db)} dB</b>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;">
+          <div style="text-align:center;"><div style="font-size:11px;color:var(--muted);margin-bottom:4px;">GT 원본</div><img src="${res.gt_data_url}" style="width:100%;border-radius:6px;border:1px solid var(--border);" /></div>
+          <div style="text-align:center;"><div style="font-size:11px;color:var(--muted);margin-bottom:4px;">합성 열화</div><img src="${res.degraded_data_url}" style="width:100%;border-radius:6px;border:1px solid var(--border);" /></div>
+          <div style="text-align:center;"><div style="font-size:11px;color:var(--muted);margin-bottom:4px;">모델 복원</div><img src="${res.restored_data_url}" style="width:100%;border-radius:6px;border:1px solid var(--border);" /></div>
+        </div>
+      `;
+    } catch (err) {
+      box.innerHTML = `<p style="color:var(--red);">미리보기 오류: ${esc(err.message)}</p>`;
+    }
+  });
+
+  function renderHdPixelReport(report) {
+    if (!report) return;
+    const v = report.verification || {};
+    const g1 = v.gate1_onnx_io_fp32 || {};
+    const g2 = v.gate2_extreme_zero_nan || {};
+    const g3 = v.gate3_fp32_vs_ort_fp16 || {};
+    const g4 = v.gate4_tiled_hann_seam || {};
+    const pill = (ok, label) => `<span class="badge ${ok ? 'b-confirmed' : 'b-rejected'}">${ok ? 'PASS' : 'FAIL'} ${label}</span>`;
+    $('hdVerifyCard').innerHTML = `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+        ${pill(!!g1.passed, 'G1 FP32 I/O + 동적 H/W')}
+        ${pill(!!g2.passed, 'G2 Zero-NaN/Inf')}
+        ${pill(!!g3.passed, `G3 FP32↔FP16 (${g3.psnr_db ?? '-'} dB / ${g3.mae_u8 ?? '-'} u8)`)}
+        ${pill(!!g4.passed, `G4 Hann 타일 (${g4.tiled_mae_u8 ?? '-'} u8)`)}
+      </div>
+      <div>
+        모델 <b>${esc(report.hd_model_name)}</b> (${esc(report.arch)}, ${esc(report.scale)}×) ·
+        FP16 ONNX <b>${esc(report.export?.size_mb ?? '-')} MB</b> ·
+        Perceptual: <code>${esc(report.metrics?.perceptual_backend ?? '-')}</code> ·
+        Val PSNR <b>${esc(report.metrics?.degraded_psnr_db ?? '-')} → ${esc(report.metrics?.val_psnr_after_db ?? '-')} dB</b>
+      </div>
+    `;
+  }
+
+  async function refreshHdPixelStatus() {
+    if (!state.dataset) return;
+    const name = encodeURIComponent($('hdPixelNameIn').value.trim() || 'my_hd_nafnet');
+    try {
+      const data = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/status?hd_model_name=${name}`);
+      const job = data.job;
+      if (job) {
+        $('hdPixelJobBadge').textContent = `${job.status} (${job.current}/${job.total})`;
+        $('hdPixelJobBadge').className = 'badge ' + (job.status === 'completed' ? 'b-confirmed' : job.status === 'failed' ? 'b-rejected' : 'b-review');
+        if (job.status === 'running' && !hdPixelPoll) {
+          hdPixelPoll = setInterval(refreshHdPixelStatus, 1500);
+        } else if (job.status !== 'running' && hdPixelPoll) {
+          clearInterval(hdPixelPoll);
+          hdPixelPoll = null;
+          refreshHdExports();
+        }
+      }
+      if (data.report) renderHdPixelReport(data.report);
+    } catch (_) {}
+  }
+
+  $('hdPixelTrainBtn').addEventListener('click', async () => {
+    if (!state.dataset) { toast('먼저 Step 1에서 데이터셋을 선택하세요.', 3000); return; }
+    const btn = $('hdPixelTrainBtn');
+    btn.disabled = true;
+    try {
+      await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/train`, {
+        method: 'POST',
+        body: JSON.stringify({
+          hd_model_name: $('hdPixelNameIn').value.trim() || 'my_hd_nafnet',
+          arch: $('hdPixelArchIn').value,
+          preset: $('hdPixelPresetIn').value,
+          steps: Number($('hdPixelStepsIn').value) || 40,
+          patch_size: Number($('hdPixelPatchIn').value) || 128,
+          real_pair_ratio: Number($('hdPixelRealRatioIn').value) || 0.0,
+        }),
+      });
+      toast('Track 2-B HD 픽셀 모델 파인튜닝 시작!');
+      if (hdPixelPoll) clearInterval(hdPixelPoll);
+      hdPixelPoll = setInterval(refreshHdPixelStatus, 1200);
+      refreshHdPixelStatus();
+    } catch (err) {
+      toast('HD 픽셀 학습 시작 실패: ' + err.message, 4000);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function refreshHdExports() {
+    try {
+      const data = await api('/api/hd/exports');
+      const pols = data.policies || [];
+      const pix = data.pixel_models || [];
+      const lines = [];
+      pols.forEach((p) => lines.push(`• [2-A] <b>${esc(p.policy_name)}</b> (${esc(p.profile)}) · ${esc(p.size_kb)} KB FP32 ONNX`));
+      pix.forEach((m) => lines.push(`• [2-B] <b>${esc(m.hd_model_name)}</b> (${esc(m.arch)}, ${esc(m.scale)}×) · ${esc(m.size_mb)} MB FP16 ONNX ${m.verification?.passed ? '✅' : '⚠️'}`));
+      $('hdExportsListBox').innerHTML = lines.length ? lines.join('<br />') : '아직 내보낸 Track 2 모델이 없습니다.';
+    } catch (_) {}
+  }
+  $('hdRefreshExportsBtn').addEventListener('click', refreshHdExports);
 
   loadSystemInfo();
   refreshDatasetList();

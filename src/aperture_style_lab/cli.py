@@ -69,6 +69,14 @@ def _cmd_golden_verify(args: argparse.Namespace) -> int:
                 f"full_mae={r['full_mae_u8']:.4f} (PSNR {r['full_psnr_db']} dB)  "
                 f"smooth_mae={r['smooth_full_mae_u8']:.4f}"
             )
+        if "hd_feature_parity" in report:
+            print(f"Gate 3 — 36D HD Feature Parity (limit < {report['limits']['hd_feature_max_abs_err']:.1e}):")
+            for r in report["hd_feature_parity"]:
+                tag = "PASS" if r["passed"] else "FAIL"
+                print(
+                    f"  [{tag}] {r['name']:<28} max_err={r['max_abs_err']:.3e}  "
+                    f"baseline_match={r['baseline_policy_match']}"
+                )
     return 0 if report["passed"] else 1
 
 
@@ -158,6 +166,112 @@ def _cmd_tune_dpo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_train_hd_policy(args: argparse.Namespace) -> int:
+    from .hd.policy_train import train_hd_policy_model
+
+    store = DatasetStore()
+
+    def _on_progress(cur: int, total: int, val_mae: float) -> None:
+        print(f"[hd_policy] {cur}/{total}  val_mae={val_mae:.4f}", flush=True)
+
+    rep = train_hd_policy_model(
+        store,
+        args.dataset,
+        args.policy,
+        profile=args.profile,
+        epochs=args.epochs,
+        hidden_dim=args.hidden_dim,
+        device=args.device,
+        exports_dir=Path(args.out_dir),
+        progress_cb=_on_progress,
+    )
+    print(json.dumps({"metrics": rep["metrics"], "export": rep["export"]}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_tune_hd_dpo(args: argparse.Namespace) -> int:
+    from .hd.policy_train import tune_hd_policy_with_preferences
+
+    store = DatasetStore()
+    res = tune_hd_policy_with_preferences(
+        store,
+        args.dataset,
+        args.policy,
+        profile=args.profile,
+        steps=args.steps,
+        beta=args.beta,
+        device=args.device,
+        exports_dir=Path(args.out_dir),
+    )
+    print(json.dumps({k: v for k, v in res.items() if k != "manifest"}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_train_hd_pixel(args: argparse.Namespace) -> int:
+    from .hd.pixel_train import train_hd_pixel_model
+
+    store = DatasetStore()
+
+    def _on_progress(cur: int, total: int, loss: float) -> None:
+        print(f"[hd_pixel] {cur}/{total}  loss={loss:.5f}", flush=True)
+
+    rep = train_hd_pixel_model(
+        store,
+        args.dataset,
+        args.model,
+        arch=args.arch,
+        preset=args.preset,
+        steps=args.steps,
+        batch_size=args.batch_size,
+        patch_size=args.patch_size,
+        real_pair_ratio=args.real_pair_ratio,
+        perceptual_mode=args.perceptual,
+        warm_start_checkpoint=args.warm_start,
+        device=args.device,
+        exports_dir=Path(args.out_dir),
+        progress_cb=_on_progress,
+    )
+    print(
+        json.dumps(
+            {
+                "metrics": rep["metrics"],
+                "export": rep["export"],
+                "verification": rep["verification"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0 if rep["verification"].get("passed", False) else 1
+
+
+def _cmd_export_hd_pixel(args: argparse.Namespace) -> int:
+    from .hd.pixel_export import export_hd_pixel_package
+    from .hd.pixel_models import load_hd_pixel_checkpoint
+
+    model, meta = load_hd_pixel_checkpoint(Path(args.checkpoint), device="cpu")
+    info = export_hd_pixel_package(
+        model,
+        args.model,
+        out_root=Path(args.out_dir),
+        training_stats=meta.get("training_stats"),
+        opset=17,
+        verify=True,
+    )
+    print(json.dumps({k: v for k, v in info.items() if k != "manifest"}, ensure_ascii=False, indent=2))
+    return 0 if info["verification"].get("passed", False) else 1
+
+
+def _cmd_verify_hd(args: argparse.Namespace) -> int:
+    from .hd.pixel_export import verify_exported_hd_onnx
+    from .hd.pixel_models import load_hd_pixel_checkpoint
+
+    model, _ = load_hd_pixel_checkpoint(Path(args.checkpoint), device="cpu")
+    res = verify_exported_hd_onnx(Path(args.onnx), model)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["passed"] else 1
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     url = f"http://{args.host}:{args.port}"
     if args.open:
@@ -170,7 +284,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aperture-style-lab",
-        description="Local AI color/tone style training studio for Aperture World Portrait HD",
+        description="Local AI color/tone style & Track 2 HD training studio for Aperture World Portrait HD",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -187,7 +301,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--no-recursive", action="store_true")
     p_scan.set_defaults(func=_cmd_scan)
 
-    p_gv = sub.add_parser("golden-verify", help="Verify 68D feature and 3-sample JS/PyTorch renderer parity")
+    p_gv = sub.add_parser("golden-verify", help="Verify 68D features, 3-sample renderer, and 36D HD parity")
     p_gv.add_argument("--json", action="store_true", help="Output raw JSON report")
     p_gv.set_defaults(func=_cmd_golden_verify)
 
@@ -228,6 +342,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_dpo.add_argument("--device", default="auto", help="auto | cuda | cpu")
     p_dpo.add_argument("--out-dir", default=str(EXPORTS_DIR))
     p_dpo.set_defaults(func=_cmd_tune_dpo)
+
+    p_hdp = sub.add_parser("train-hd-policy", help="Train Track 2-A HD policy MLP (<100KB FP32 ONNX)")
+    p_hdp.add_argument("--dataset", required=True, help="Saved dataset name")
+    p_hdp.add_argument("--policy", required=True, help="Output HD policy package name")
+    p_hdp.add_argument("--profile", choices=("hd_core9", "hd_full15"), default="hd_core9")
+    p_hdp.add_argument("--epochs", type=int, default=160)
+    p_hdp.add_argument("--hidden-dim", type=int, default=64)
+    p_hdp.add_argument("--device", default="auto")
+    p_hdp.add_argument("--out-dir", default=str(EXPORTS_DIR))
+    p_hdp.set_defaults(func=_cmd_train_hd_policy)
+
+    p_hddpo = sub.add_parser("tune-hd-dpo", help="Tune Track 2-A HD policy via Cauchy DPO")
+    p_hddpo.add_argument("--dataset", required=True, help="Saved dataset name")
+    p_hddpo.add_argument("--policy", required=True, help="HD policy package name")
+    p_hddpo.add_argument("--profile", choices=("hd_core9", "hd_full15"), default="hd_core9")
+    p_hddpo.add_argument("--steps", type=int, default=60)
+    p_hddpo.add_argument("--beta", type=float, default=2.0)
+    p_hddpo.add_argument("--device", default="auto")
+    p_hddpo.add_argument("--out-dir", default=str(EXPORTS_DIR))
+    p_hddpo.set_defaults(func=_cmd_tune_hd_dpo)
+
+    p_hdx = sub.add_parser("train-hd-pixel", help="Fine-tune Track 2-B HD pixel model (FP16 ONNX)")
+    p_hdx.add_argument("--dataset", required=True, help="Saved dataset name")
+    p_hdx.add_argument("--model", required=True, help="Output HD pixel model package name")
+    p_hdx.add_argument("--arch", choices=("nafnet_lite_1x", "span_lite_2x"), default="nafnet_lite_1x")
+    p_hdx.add_argument("--preset", choices=("light", "medium", "heavy"), default="medium")
+    p_hdx.add_argument("--steps", type=int, default=80)
+    p_hdx.add_argument("--batch-size", type=int, default=4)
+    p_hdx.add_argument("--patch-size", type=int, default=128)
+    p_hdx.add_argument("--real-pair-ratio", type=float, default=0.0)
+    p_hdx.add_argument("--perceptual", choices=("auto", "lpips", "torchvision", "builtin"), default="auto")
+    p_hdx.add_argument("--warm-start", default=None, help="Optional .pt checkpoint path")
+    p_hdx.add_argument("--device", default="auto")
+    p_hdx.add_argument("--out-dir", default=str(EXPORTS_DIR))
+    p_hdx.set_defaults(func=_cmd_train_hd_pixel)
+
+    p_hde = sub.add_parser("export-hd-pixel", help="Export Track 2-B checkpoint to FP16 ONNX + hd_manifest.json")
+    p_hde.add_argument("--checkpoint", required=True)
+    p_hde.add_argument("--model", required=True)
+    p_hde.add_argument("--out-dir", default=str(EXPORTS_DIR))
+    p_hde.set_defaults(func=_cmd_export_hd_pixel)
+
+    p_hdv = sub.add_parser("verify-hd", help="Run 4-stage browser compatibility verification on HD FP16 ONNX")
+    p_hdv.add_argument("--onnx", required=True)
+    p_hdv.add_argument("--checkpoint", required=True)
+    p_hdv.set_defaults(func=_cmd_verify_hd)
 
     p_serve = sub.add_parser("serve", help="Run the local darkroom review studio web UI")
     p_serve.add_argument("--host", default="127.0.0.1")

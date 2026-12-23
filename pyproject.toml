@@ -30,6 +30,10 @@ ml = [
     "onnxruntime>=1.19",
     "onnxscript>=0.1",
 ]
+hd = [
+    "lpips>=0.1.4",
+    "torchvision>=0.20",
+]
 dev = [
     "pytest>=8.0",
     "httpx>=0.27",

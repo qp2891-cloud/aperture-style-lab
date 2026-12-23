@@ -266,4 +266,120 @@ def test_web_api_end_to_end_and_thumb_security(tmp_path: Path) -> None:
     assert r_dpo.json()["preference_rounds"] == 1
     assert r_dpo.json()["export"]["size_bytes"] < 102400
 
+    # --- Step 4: Track 2-A HD Policy API ---
+    r_hdp = client.post(
+        "/api/datasets/api_demo/hd/policy/train",
+        json={"policy_name": "api_hd_pol", "profile": "hd_core9", "epochs": 12, "device": "cpu"},
+    )
+    assert r_hdp.status_code == 200
+    hdp_report = None
+    for _ in range(80):
+        r_hs = client.get(
+            "/api/datasets/api_demo/hd/policy/status",
+            params={"policy_name": "api_hd_pol", "profile": "hd_core9"},
+        )
+        assert r_hs.status_code == 200
+        hb = r_hs.json()
+        assert hb["job"]["status"] != "failed", hb["job"]
+        if hb["job"]["status"] == "completed" and hb["report"] is not None:
+            hdp_report = hb["report"]
+            break
+        time.sleep(0.15)
+    assert hdp_report is not None
+    assert hdp_report["export"]["size_bytes"] < 102400
+
+    r_hab = client.post(
+        "/api/datasets/api_demo/hd/policy/ab/sample",
+        json={"policy_name": "api_hd_pol", "profile": "hd_core9", "seed": 7},
+    )
+    assert r_hab.status_code == 200
+    hab = r_hab.json()
+    assert len(hab["feature_36d"]) == 36
+
+    r_habr = client.post(
+        "/api/datasets/api_demo/hd/policy/ab/render",
+        json={"photo_path": hab["photo_path"], "params": hab["candidate_b"], "max_side": 160},
+    )
+    assert r_habr.status_code == 200
+    assert r_habr.headers["content-type"] == "image/jpeg"
+
+    r_hab_deny = client.post(
+        "/api/datasets/api_demo/hd/policy/ab/render",
+        json={"photo_path": str(outside_img), "params": hab["candidate_a"], "max_side": 160},
+    )
+    assert r_hab_deny.status_code == 403
+
+    r_hfb = client.post(
+        "/api/datasets/api_demo/hd/policy/feedback",
+        json={
+            "policy_name": "api_hd_pol",
+            "profile": "hd_core9",
+            "model_version": hab["model_version"],
+            "photo_id": hab["photo_id"],
+            "photo_path": hab["photo_path"],
+            "feature_36d": hab["feature_36d"],
+            "candidate_a": hab["candidate_a"],
+            "candidate_b": hab["candidate_b"],
+            "candidate_b_label": hab["candidate_b_label"],
+            "winner": "b",
+        },
+    )
+    assert r_hfb.status_code == 200
+    assert r_hfb.json()["summary"]["b_wins"] == 1
+
+    r_hdpo = client.post(
+        "/api/datasets/api_demo/hd/policy/tune-dpo",
+        json={"policy_name": "api_hd_pol", "profile": "hd_core9", "steps": 15, "device": "cpu"},
+    )
+    assert r_hdpo.status_code == 200
+    assert r_hdpo.json()["preference_rounds"] == 1
+    assert r_hdpo.json()["ort_max_abs_err"] < 1e-4
+
+    # --- Step 4: Track 2-B HD Pixel API ---
+    r_gt = client.get("/api/datasets/api_demo/hd/pixel/gt-pool", params={"min_dim": 64})
+    assert r_gt.status_code == 200
+    assert r_gt.json()["accepted_count"] >= 1
+
+    r_pv = client.post(
+        "/api/datasets/api_demo/hd/pixel/preview",
+        json={"arch": "span_lite_2x", "preset": "light", "crop_size": 96},
+    )
+    assert r_pv.status_code == 200
+    assert r_pv.json()["gt_data_url"].startswith("data:image/jpeg;base64,")
+
+    r_pt = client.post(
+        "/api/datasets/api_demo/hd/pixel/train",
+        json={
+            "hd_model_name": "api_span_smoke",
+            "arch": "span_lite_2x",
+            "preset": "light",
+            "steps": 2,
+            "batch_size": 1,
+            "patch_size": 64,
+            "channels": 16,
+            "perceptual_mode": "builtin",
+            "device": "cpu",
+        },
+    )
+    assert r_pt.status_code == 200
+    px_report = None
+    for _ in range(120):
+        r_ps = client.get(
+            "/api/datasets/api_demo/hd/pixel/status",
+            params={"hd_model_name": "api_span_smoke"},
+        )
+        assert r_ps.status_code == 200
+        pb = r_ps.json()
+        assert pb["job"]["status"] != "failed", pb["job"]
+        if pb["job"]["status"] == "completed" and pb["report"] is not None:
+            px_report = pb["report"]
+            break
+        time.sleep(0.2)
+    assert px_report is not None
+    assert px_report["verification"]["passed"] is True, px_report["verification"]
+
+    r_hde = client.get("/api/hd/exports")
+    assert r_hde.status_code == 200
+    assert any(p["policy_name"] == "api_hd_pol" for p in r_hde.json()["policies"])
+    assert any(m["hd_model_name"] == "api_span_smoke" for m in r_hde.json()["pixel_models"])
 

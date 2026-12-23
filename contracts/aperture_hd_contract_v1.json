@@ -1,0 +1,199 @@
+{
+  "schema_version": "1.0.0",
+  "compatible_app": "aperture-world-portrait-hd",
+  "contract_name": "aperture_hd_contract_v1",
+  "feature_spec": {
+    "name": "aw_hd_diag_v1",
+    "dim": 36,
+    "patch_size": 256,
+    "max_patches": 4,
+    "single_patch_max_dim": 640,
+    "single_patch_cap": 512,
+    "feature_names": [
+      "noise_lum",
+      "noise_chroma",
+      "noise_combined",
+      "sig_l_norm",
+      "sig_c_norm",
+      "chroma_noise_ratio",
+      "low_light",
+      "p10_norm",
+      "p25_norm",
+      "p50_norm",
+      "defocus",
+      "motion_blur",
+      "eff_lap_var_log",
+      "tenengrad_log",
+      "d2_ratio_log",
+      "aniso_ratio_log",
+      "jpeg_block",
+      "block_ratio_excess",
+      "oversharpen",
+      "overshoot_ratio",
+      "skin_texture_loss",
+      "skin_pixel_ratio",
+      "skin_micro_lap_log",
+      "highlight_clip_pct",
+      "shadow_clip_pct",
+      "face_width_ratio",
+      "face_area_ratio",
+      "has_face_flag",
+      "raw_max_dim_log",
+      "raw_min_dim_log",
+      "exif_iso_log",
+      "has_iso_flag",
+      "aspect_ratio_norm",
+      "luma_std_norm",
+      "sat_mean_norm",
+      "edge_density"
+    ]
+  },
+  "profiles": {
+    "hd_core9": [
+      "nrStrength",
+      "fgRatio",
+      "hdStrength",
+      "skinProt",
+      "skinHlf",
+      "eye",
+      "hair",
+      "sharp",
+      "clarity"
+    ],
+    "hd_full15": [
+      "nrStrength",
+      "fgRatio",
+      "hdStrength",
+      "skinProt",
+      "skinHlf",
+      "eye",
+      "hair",
+      "sharp",
+      "clarity",
+      "eyebrow",
+      "lip",
+      "irisLift",
+      "bgCalm",
+      "nrCol",
+      "nrLum"
+    ]
+  },
+  "param_specs": {
+    "nrStrength": {
+      "min": 0,
+      "max": 100,
+      "default": 0,
+      "aperture_target": "AI_NR.strength"
+    },
+    "fgRatio": {
+      "min": 0,
+      "max": 100,
+      "default": 50,
+      "aperture_target": "AI_NR.fgRatio"
+    },
+    "hdStrength": {
+      "min": 0,
+      "max": 100,
+      "default": 32,
+      "aperture_target": "AI_HD.strength"
+    },
+    "skinProt": {
+      "min": 0,
+      "max": 100,
+      "default": 60,
+      "aperture_target": "AI_HD.partDetail.skinProt"
+    },
+    "skinHlf": {
+      "min": 0,
+      "max": 100,
+      "default": 75,
+      "aperture_target": "AI_HD.partDetail.skinHlf"
+    },
+    "eye": {
+      "min": 0,
+      "max": 100,
+      "default": 72,
+      "aperture_target": "AI_HD.partDetail.eye"
+    },
+    "hair": {
+      "min": 0,
+      "max": 100,
+      "default": 72,
+      "aperture_target": "AI_HD.partDetail.hair"
+    },
+    "sharp": {
+      "min": 0,
+      "max": 100,
+      "default": 12,
+      "aperture_target": "S.g.sharp"
+    },
+    "clarity": {
+      "min": -100,
+      "max": 100,
+      "default": 0,
+      "aperture_target": "S.g.clarity"
+    },
+    "eyebrow": {
+      "min": 0,
+      "max": 100,
+      "default": 58,
+      "aperture_target": "AI_HD.partDetail.eyebrow"
+    },
+    "lip": {
+      "min": 0,
+      "max": 100,
+      "default": 30,
+      "aperture_target": "AI_HD.partDetail.lip"
+    },
+    "irisLift": {
+      "min": 0,
+      "max": 100,
+      "default": 52,
+      "aperture_target": "AI_HD.partDetail.irisLift"
+    },
+    "bgCalm": {
+      "min": 0,
+      "max": 100,
+      "default": 58,
+      "aperture_target": "AI_HD.partDetail.bgCalm"
+    },
+    "nrCol": {
+      "min": 0,
+      "max": 100,
+      "default": 24,
+      "aperture_target": "S.g.nrCol"
+    },
+    "nrLum": {
+      "min": 0,
+      "max": 100,
+      "default": 18,
+      "aperture_target": "S.g.nrLum"
+    }
+  },
+  "safety_guards": {
+    "glassesProtect": 85,
+    "p0_1_no_sr4x_noisy_ge400": true,
+    "p0_4_no_realplksr_1x": true,
+    "p0_6_strict_motion_vs_defocus": true
+  },
+  "pixel_models": {
+    "default_arch": "nafnet_lite_1x",
+    "supported_archs": {
+      "nafnet_lite_1x": {
+        "role": "restore_1x",
+        "scale": 1,
+        "alignTo": 16,
+        "default_width": 24,
+        "recommended_provider": "webgpu"
+      },
+      "span_lite_2x": {
+        "role": "sr2x",
+        "scale": 2,
+        "alignTo": 8,
+        "default_channels": 40,
+        "recommended_provider": "webgpu"
+      }
+    },
+    "chunk_limit_bytes": 20971520
+  }
+}

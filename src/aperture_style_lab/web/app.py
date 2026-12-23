@@ -108,6 +108,77 @@ class TuneDpoRequest(BaseModel):
     device: str = "auto"
 
 
+class HdPolicyTrainRequest(BaseModel):
+    policy_name: str = Field(..., min_length=1, max_length=80)
+    profile: Literal["hd_core9", "hd_full15"] = "hd_core9"
+    epochs: int = Field(160, ge=1, le=3000)
+    hidden_dim: int = Field(64, ge=16, le=96)
+    lr: float = Field(2e-3, gt=0.0, le=0.1)
+    device: str = "auto"
+
+
+class HdPolicyAbSampleRequest(BaseModel):
+    policy_name: str = Field(..., min_length=1, max_length=80)
+    profile: Literal["hd_core9", "hd_full15"] = "hd_core9"
+    photo_path: Optional[str] = None
+    seed: Optional[int] = None
+
+
+class HdPolicyAbRenderRequest(BaseModel):
+    photo_path: str = Field(..., min_length=1)
+    params: dict[str, float]
+    max_side: int = Field(480, ge=64, le=1200)
+
+
+class HdPolicyFeedbackRequest(BaseModel):
+    policy_name: str = Field(..., min_length=1, max_length=80)
+    profile: Literal["hd_core9", "hd_full15"] = "hd_core9"
+    model_version: str = ""
+    photo_id: str
+    photo_path: str
+    feature_36d: list[float] = Field(..., min_length=36, max_length=36)
+    candidate_a: dict[str, float]
+    candidate_b: dict[str, float]
+    candidate_a_label: str = "policy_current"
+    candidate_b_label: str = "explore_variant"
+    winner: Literal["a", "b", "tie", "skip"]
+    notes: str = ""
+
+
+class HdPolicyTuneDpoRequest(BaseModel):
+    policy_name: str = Field(..., min_length=1, max_length=80)
+    profile: Literal["hd_core9", "hd_full15"] = "hd_core9"
+    steps: int = Field(60, ge=5, le=1000)
+    lr: float = Field(5e-4, gt=0.0, le=0.1)
+    beta: float = Field(2.0, gt=0.0, le=20.0)
+    sigma: float = Field(0.25, gt=0.01, le=2.0)
+    device: str = "auto"
+
+
+class HdPixelPreviewRequest(BaseModel):
+    photo_path: Optional[str] = None
+    arch: Literal["nafnet_lite_1x", "span_lite_2x"] = "nafnet_lite_1x"
+    preset: Literal["light", "medium", "heavy"] = "medium"
+    crop_size: int = Field(192, ge=64, le=384)
+    hd_model_name: Optional[str] = None
+    seed: int = 42
+
+
+class HdPixelTrainRequest(BaseModel):
+    hd_model_name: str = Field(..., min_length=1, max_length=80)
+    arch: Literal["nafnet_lite_1x", "span_lite_2x"] = "nafnet_lite_1x"
+    preset: Literal["light", "medium", "heavy"] = "medium"
+    steps: int = Field(40, ge=1, le=5000)
+    batch_size: int = Field(4, ge=1, le=32)
+    patch_size: int = Field(128, ge=64, le=384)
+    lr: float = Field(2e-4, gt=0.0, le=0.05)
+    real_pair_ratio: float = Field(0.0, ge=0.0, le=0.5)
+    perceptual_mode: Literal["auto", "lpips", "torchvision", "builtin"] = "auto"
+    width: Optional[int] = Field(None, ge=8, le=64)
+    channels: Optional[int] = Field(None, ge=8, le=64)
+    device: str = "auto"
+
+
 class FitJobManager:
     """Thread-safe tracker for background inverse-fitting jobs per (dataset, profile)."""
 
@@ -268,6 +339,174 @@ class TrainJobManager:
         return dict(state)
 
 
+class HdPolicyJobManager:
+    """Thread-safe tracker for Track 2-A HD policy training jobs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def get(self, dataset_name: str, policy_name: str, profile: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            job = self._jobs.get((dataset_name, policy_name, profile))
+            return dict(job) if job is not None else None
+
+    def start(
+        self,
+        store: DatasetStore,
+        exports_dir: Path,
+        dataset_name: str,
+        policy_name: str,
+        req: HdPolicyTrainRequest,
+    ) -> dict[str, Any]:
+        key = (dataset_name, policy_name, req.profile)
+        with self._lock:
+            cur = self._jobs.get(key)
+            if cur is not None and cur.get("status") == "running":
+                return dict(cur)
+            state: dict[str, Any] = {
+                "dataset_name": dataset_name,
+                "policy_name": policy_name,
+                "profile": req.profile,
+                "status": "running",
+                "current": 0,
+                "total": req.epochs,
+                "metric": 0.0,
+                "error": None,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": None,
+            }
+            self._jobs[key] = state
+
+        def _worker() -> None:
+            from ..hd.policy_train import train_hd_policy_model
+
+            def _progress(ep: int, tot: int, val_mae: float) -> None:
+                with self._lock:
+                    st = self._jobs.get(key)
+                    if st is not None:
+                        st["current"] = ep
+                        st["total"] = tot
+                        st["metric"] = round(float(val_mae), 4)
+
+            try:
+                train_hd_policy_model(
+                    store,
+                    dataset_name,
+                    policy_name,
+                    profile=req.profile,
+                    epochs=req.epochs,
+                    hidden_dim=req.hidden_dim,
+                    lr=req.lr,
+                    device=req.device,
+                    exports_dir=exports_dir,
+                    progress_cb=_progress,
+                )
+                with self._lock:
+                    st = self._jobs.get(key)
+                    if st is not None:
+                        st["status"] = "completed"
+                        st["current"] = st["total"]
+                        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+            except Exception as exc:
+                with self._lock:
+                    st = self._jobs.get(key)
+                    if st is not None:
+                        st["status"] = "failed"
+                        st["error"] = str(exc)
+                        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return dict(state)
+
+
+class HdPixelJobManager:
+    """Thread-safe tracker for Track 2-B HD pixel model fine-tuning jobs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def get(self, dataset_name: str, hd_model_name: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            job = self._jobs.get((dataset_name, hd_model_name))
+            return dict(job) if job is not None else None
+
+    def start(
+        self,
+        store: DatasetStore,
+        exports_dir: Path,
+        dataset_name: str,
+        hd_model_name: str,
+        req: HdPixelTrainRequest,
+    ) -> dict[str, Any]:
+        key = (dataset_name, hd_model_name)
+        with self._lock:
+            cur = self._jobs.get(key)
+            if cur is not None and cur.get("status") == "running":
+                return dict(cur)
+            state: dict[str, Any] = {
+                "dataset_name": dataset_name,
+                "hd_model_name": hd_model_name,
+                "arch": req.arch,
+                "status": "running",
+                "current": 0,
+                "total": req.steps,
+                "metric": 0.0,
+                "error": None,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": None,
+            }
+            self._jobs[key] = state
+
+        def _worker() -> None:
+            from ..hd.pixel_train import train_hd_pixel_model
+
+            def _progress(step: int, tot: int, loss_val: float) -> None:
+                with self._lock:
+                    st = self._jobs.get(key)
+                    if st is not None:
+                        st["current"] = step
+                        st["total"] = tot
+                        st["metric"] = round(float(loss_val), 5)
+
+            try:
+                train_hd_pixel_model(
+                    store,
+                    dataset_name,
+                    hd_model_name,
+                    arch=req.arch,
+                    preset=req.preset,
+                    steps=req.steps,
+                    batch_size=req.batch_size,
+                    patch_size=req.patch_size,
+                    lr=req.lr,
+                    width=req.width,
+                    channels=req.channels,
+                    real_pair_ratio=req.real_pair_ratio,
+                    perceptual_mode=req.perceptual_mode,
+                    device=req.device,
+                    exports_dir=exports_dir,
+                    progress_cb=_progress,
+                )
+                with self._lock:
+                    st = self._jobs.get(key)
+                    if st is not None:
+                        st["status"] = "completed"
+                        st["current"] = st["total"]
+                        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+            except Exception as exc:
+                with self._lock:
+                    st = self._jobs.get(key)
+                    if st is not None:
+                        st["status"] = "failed"
+                        st["error"] = str(exc)
+                        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return dict(state)
+
+
 def _is_within(path: Path, root: Path) -> bool:
     try:
         path.relative_to(root)
@@ -292,7 +531,9 @@ def create_app(
     store = DatasetStore(base_dir=datasets_dir)
     fit_jobs = FitJobManager()
     train_jobs = TrainJobManager()
-    app = FastAPI(title="aperture-style-lab Studio", version="0.3.0")
+    hd_policy_jobs = HdPolicyJobManager()
+    hd_pixel_jobs = HdPixelJobManager()
+    app = FastAPI(title="aperture-style-lab Studio", version="0.4.0")
 
     @app.get("/")
     def index() -> FileResponse:
@@ -747,6 +988,329 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Step 4: Track 2 HD Quality Enhancement (2-A Policy + 2-B Pixel Fine-Tuner) ---
+
+    @app.get("/api/hd/exports")
+    def list_hd_exports() -> dict[str, Any]:
+        from ..hd.pixel_export import list_exported_hd_pixel_models
+        from ..hd.policy_export import list_exported_hd_policies
+
+        return {
+            "policies": list_exported_hd_policies(exp_dir),
+            "pixel_models": list_exported_hd_pixel_models(exp_dir),
+        }
+
+    @app.post("/api/datasets/{name}/hd/policy/train")
+    def start_hd_policy_train(name: str, req: HdPolicyTrainRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(name)
+            safe_pol = sanitize_dataset_name(req.policy_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not ds.get("items"):
+            raise HTTPException(status_code=400, detail="데이터셋에 학습 가능한 사진이 없습니다.")
+        job = hd_policy_jobs.start(store, exp_dir, ds["name"], safe_pol, req)
+        return {"job": job}
+
+    @app.get("/api/datasets/{name}/hd/policy/status")
+    def get_hd_policy_status(
+        name: str,
+        policy_name: str = Query(..., min_length=1),
+        profile: Literal["hd_core9", "hd_full15"] = Query("hd_core9"),
+    ) -> dict[str, Any]:
+        try:
+            safe_name = sanitize_dataset_name(name)
+            safe_pol = sanitize_dataset_name(policy_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        from ..hd.policy_train import hd_policy_report_path
+
+        job = hd_policy_jobs.get(safe_name, safe_pol, profile)
+        report_data: Optional[dict[str, Any]] = None
+        rp = hd_policy_report_path(store, safe_name, safe_pol)
+        if rp.is_file():
+            try:
+                cand = json.loads(rp.read_text(encoding="utf-8"))
+                if cand.get("profile") == profile:
+                    report_data = cand
+            except Exception:
+                report_data = None
+        return {"job": job, "report": report_data}
+
+    @app.post("/api/datasets/{name}/hd/policy/ab/sample")
+    def hd_policy_ab_sample(name: str, req: HdPolicyAbSampleRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(name)
+            safe_pol = sanitize_dataset_name(req.policy_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        from ..hd.features import extract_hd_features_from_pil
+        from ..hd.policy_model import load_hd_policy_checkpoint
+        from ..hd.policy_train import generate_hd_ab_candidates, hd_policy_checkpoint_path
+
+        ckpt = hd_policy_checkpoint_path(store, ds["name"], safe_pol)
+        if not ckpt.is_file():
+            raise HTTPException(status_code=404, detail=f"학습된 HD 정책 체크포인트가 없습니다: {safe_pol}")
+        model, meta = load_hd_policy_checkpoint(ckpt, device="cpu")
+        if model.profile != req.profile:
+            raise HTTPException(status_code=400, detail=f"체크포인트 프로필({model.profile}) != 요청({req.profile})")
+
+        raw_root = Path(ds["raw_dir"]).resolve()
+        edited_root = Path(ds["edited_dir"]).resolve()
+        pool_paths = [
+            Path((it.get("edited") or {}).get("path") or it.get("edited_path", ""))
+            for it in ds.get("items", [])
+            if it.get("review_status") != "rejected"
+        ]
+        pool_paths = [p for p in pool_paths if p.is_file()]
+        if not pool_paths:
+            pool_paths = [Path(r["path"]) for r in ds.get("raw_files", [])]
+        if not pool_paths:
+            raise HTTPException(status_code=400, detail="데이터셋에 사진이 없습니다.")
+
+        if req.photo_path:
+            chosen = Path(req.photo_path).resolve()
+            if not (_is_within(chosen, raw_root) or _is_within(chosen, edited_root)):
+                raise HTTPException(status_code=403, detail="Access denied: path outside dataset directories.")
+        else:
+            rng = np.random.default_rng(req.seed)
+            chosen = pool_paths[int(rng.integers(0, len(pool_paths)))].resolve()
+
+        res = load_image_safe(chosen, max_side=768, prefer_embedded_preview=True)
+        if not res.ok or res.image is None:
+            raise HTTPException(status_code=422, detail=res.warning or "Failed to load image.")
+
+        feat = extract_hd_features_from_pil(res.image)
+        cand_a, cand_b, b_label = generate_hd_ab_candidates(model, feat, seed=req.seed)
+        rounds = int((meta.get("training_stats") or {}).get("preference_rounds", 0))
+        photo_id = hashlib.sha1(str(chosen).encode("utf-8")).hexdigest()[:10]
+        return {
+            "dataset_name": ds["name"],
+            "policy_name": safe_pol,
+            "profile": model.profile,
+            "model_version": f"{safe_pol}:r{rounds}",
+            "photo_id": photo_id,
+            "photo_path": str(chosen),
+            "photo_filename": chosen.name,
+            "feature_36d": [round(float(v), 6) for v in feat.tolist()],
+            "candidate_a": cand_a,
+            "candidate_b": cand_b,
+            "candidate_a_label": "policy_current",
+            "candidate_b_label": b_label,
+        }
+
+    @app.post("/api/datasets/{name}/hd/policy/ab/render")
+    def hd_policy_ab_render(name: str, req: HdPolicyAbRenderRequest) -> Response:
+        try:
+            ds = store.load(name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raw_root = Path(ds["raw_dir"]).resolve()
+        edited_root = Path(ds["edited_dir"]).resolve()
+        target = Path(req.photo_path).resolve()
+        if not (_is_within(target, raw_root) or _is_within(target, edited_root)):
+            raise HTTPException(status_code=403, detail="Access denied: path outside dataset directories.")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Image not found.")
+
+        from ..hd.policy_train import render_hd_policy_preview_u8
+
+        res = load_image_safe(target, max_side=req.max_side, prefer_embedded_preview=True)
+        if not res.ok or res.image is None:
+            raise HTTPException(status_code=422, detail=res.warning or "Failed to load image.")
+        rgb_u8 = np.asarray(res.image.convert("RGB"), dtype=np.uint8)
+        out_u8 = render_hd_policy_preview_u8(rgb_u8, req.params)
+        buf = io.BytesIO()
+        Image.fromarray(out_u8, mode="RGB").save(buf, format="JPEG", quality=90, optimize=True)
+        return Response(content=buf.getvalue(), media_type="image/jpeg")
+
+    @app.post("/api/datasets/{name}/hd/policy/feedback")
+    def post_hd_feedback(name: str, req: HdPolicyFeedbackRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(name)
+            safe_pol = sanitize_dataset_name(req.policy_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        from ..hd.policy_train import (
+            HdPreferenceFeedbackRecord,
+            append_hd_feedback,
+            load_hd_feedback,
+            summarize_hd_feedback,
+        )
+
+        rec = HdPreferenceFeedbackRecord(
+            dataset_name=ds["name"],
+            policy_name=safe_pol,
+            profile=req.profile,
+            model_version=req.model_version,
+            photo_id=req.photo_id,
+            photo_path=req.photo_path,
+            feature_36d=req.feature_36d,
+            candidate_a=req.candidate_a,
+            candidate_b=req.candidate_b,
+            candidate_a_label=req.candidate_a_label,
+            candidate_b_label=req.candidate_b_label,
+            winner=req.winner,
+            notes=req.notes,
+        )
+        append_hd_feedback(store, ds["name"], rec)
+        recs = load_hd_feedback(store, ds["name"], policy_name=safe_pol, profile=req.profile)
+        return {"record_id": rec.id, "summary": summarize_hd_feedback(recs)}
+
+    @app.get("/api/datasets/{name}/hd/policy/feedback")
+    def get_hd_feedback(
+        name: str,
+        policy_name: Optional[str] = Query(None),
+        profile: Optional[Literal["hd_core9", "hd_full15"]] = Query(None),
+    ) -> dict[str, Any]:
+        try:
+            safe_name = sanitize_dataset_name(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        from ..hd.policy_train import load_hd_feedback, summarize_hd_feedback
+
+        recs = load_hd_feedback(store, safe_name, policy_name=policy_name, profile=profile)
+        return summarize_hd_feedback(recs)
+
+    @app.post("/api/datasets/{name}/hd/policy/tune-dpo")
+    def post_hd_tune_dpo(name: str, req: HdPolicyTuneDpoRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(name)
+            safe_pol = sanitize_dataset_name(req.policy_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        from ..hd.policy_train import tune_hd_policy_with_preferences
+
+        try:
+            return tune_hd_policy_with_preferences(
+                store,
+                ds["name"],
+                safe_pol,
+                profile=req.profile,
+                steps=req.steps,
+                lr=req.lr,
+                beta=req.beta,
+                sigma=req.sigma,
+                device=req.device,
+                exports_dir=exp_dir,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/datasets/{name}/hd/pixel/gt-pool")
+    def get_hd_gt_pool(
+        name: str,
+        min_dim: int = Query(512, ge=64, le=4096),
+    ) -> dict[str, Any]:
+        try:
+            ds = store.load(name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        from ..hd.degradation import collect_gt_pool
+
+        return collect_gt_pool(ds, min_dim=min_dim)
+
+    @app.post("/api/datasets/{name}/hd/pixel/preview")
+    def post_hd_pixel_preview(name: str, req: HdPixelPreviewRequest) -> dict[str, Any]:
+        import base64
+
+        try:
+            ds = store.load(name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        raw_root = Path(ds["raw_dir"]).resolve()
+        edited_root = Path(ds["edited_dir"]).resolve()
+        if req.photo_path:
+            target = Path(req.photo_path).resolve()
+            if not (_is_within(target, raw_root) or _is_within(target, edited_root)):
+                raise HTTPException(status_code=403, detail="Access denied: path outside dataset directories.")
+        else:
+            candidates = [
+                Path((it.get("edited") or {}).get("path") or it.get("edited_path", ""))
+                for it in ds.get("items", [])
+                if it.get("review_status") != "rejected"
+            ]
+            candidates = [p for p in candidates if p.is_file()]
+            if not candidates:
+                raise HTTPException(status_code=400, detail="데이터셋에 GT 후보 사진이 없습니다.")
+            target = candidates[0].resolve()
+
+        res = load_image_safe(target, max_side=1024, prefer_embedded_preview=True)
+        if not res.ok or res.image is None:
+            raise HTTPException(status_code=422, detail=res.warning or "Failed to load image.")
+
+        from ..hd.pixel_train import generate_hd_pixel_preview, hd_pixel_checkpoint_path
+
+        ckpt = None
+        if req.hd_model_name:
+            cand_ckpt = hd_pixel_checkpoint_path(store, ds["name"], req.hd_model_name)
+            if cand_ckpt.is_file():
+                ckpt = cand_ckpt
+
+        prev = generate_hd_pixel_preview(
+            np.asarray(res.image.convert("RGB"), dtype=np.uint8),
+            arch=req.arch,
+            preset=req.preset,
+            crop_size=req.crop_size,
+            checkpoint_path=ckpt,
+            seed=req.seed,
+        )
+
+        def _b64(arr: np.ndarray) -> str:
+            b = io.BytesIO()
+            Image.fromarray(arr, mode="RGB").save(b, format="JPEG", quality=92)
+            return "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode("ascii")
+
+        return {
+            "filename": target.name,
+            "source": prev["source"],
+            "scale": prev["scale"],
+            "degraded_psnr_db": prev["degraded_psnr_db"],
+            "restored_psnr_db": prev["restored_psnr_db"],
+            "gt_data_url": _b64(prev["gt_u8"]),
+            "degraded_data_url": _b64(prev["degraded_u8"]),
+            "restored_data_url": _b64(prev["restored_u8"]),
+        }
+
+    @app.post("/api/datasets/{name}/hd/pixel/train")
+    def start_hd_pixel_train(name: str, req: HdPixelTrainRequest) -> dict[str, Any]:
+        try:
+            ds = store.load(name)
+            safe_model = sanitize_dataset_name(req.hd_model_name)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not ds.get("items"):
+            raise HTTPException(status_code=400, detail="데이터셋에 GT 사진이 없습니다.")
+        job = hd_pixel_jobs.start(store, exp_dir, ds["name"], safe_model, req)
+        return {"job": job}
+
+    @app.get("/api/datasets/{name}/hd/pixel/status")
+    def get_hd_pixel_status(
+        name: str,
+        hd_model_name: str = Query(..., min_length=1),
+    ) -> dict[str, Any]:
+        try:
+            safe_name = sanitize_dataset_name(name)
+            safe_model = sanitize_dataset_name(hd_model_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        from ..hd.pixel_train import hd_pixel_report_path
+
+        job = hd_pixel_jobs.get(safe_name, safe_model)
+        report_data: Optional[dict[str, Any]] = None
+        rp = hd_pixel_report_path(store, safe_name, safe_model)
+        if rp.is_file():
+            try:
+                report_data = json.loads(rp.read_text(encoding="utf-8"))
+            except Exception:
+                report_data = None
+        return {"job": job, "report": report_data}
 
     @app.get("/api/thumb")
     def get_thumbnail(
