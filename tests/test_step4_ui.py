@@ -1,0 +1,204 @@
+"""Regression tests for Step 4 (Track 2-A/2-B) web UI handlers and button interactions."""
+
+from __future__ import annotations
+
+import re
+import socket
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import uvicorn
+from PIL import Image, ImageDraw
+
+from aperture_style_lab.dataset.matcher import match_folders
+from aperture_style_lab.dataset.store import DatasetStore
+from aperture_style_lab.web.app import STATIC_DIR, create_app
+
+
+def _make_sample_image(path: Path, bg: tuple[int, int, int], accent: tuple[int, int, int]) -> None:
+    img = Image.new("RGB", (260, 260), bg)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 20, 240, 240], outline=accent, width=6)
+    draw.ellipse([70, 50, 190, 190], fill=accent)
+    draw.ellipse([105, 100, 120, 115], fill=(25, 25, 30))
+    draw.ellipse([140, 100, 155, 115], fill=(25, 25, 30))
+    img.save(path, format="JPEG", quality=92)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_index_html_has_no_undefined_api_calls() -> None:
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    # Ensure apiJson helper exists and zero bare api(...) calls remain anywhere in index.html
+    assert "async function apiJson(" in html
+    bare_api_calls = re.findall(r"(?<![A-Za-z0-9_$.])api\s*\(", html)
+    assert bare_api_calls == [], f"Found undefined bare api(...) calls in index.html: {bare_api_calls}"
+    # Verify key Step 4 endpoints are called via apiJson
+    for endpoint in (
+        "/hd/policy/status",
+        "/hd/policy/train",
+        "/hd/policy/feedback",
+        "/hd/policy/ab/sample",
+        "/hd/policy/tune-dpo",
+        "/hd/pixel/gt-pool",
+        "/hd/pixel/preview",
+        "/hd/pixel/status",
+        "/hd/pixel/train",
+        "/api/hd/exports",
+    ):
+        assert endpoint in html
+
+
+def test_step4_track2a_and_2b_buttons_playwright_e2e(tmp_path: Path) -> None:
+    pw_mod = pytest.importorskip("playwright.sync_api")
+
+    ws = tmp_path / "workspace"
+    exports = tmp_path / "exports"
+    raw_dir = tmp_path / "raw"
+    edited_dir = tmp_path / "edited"
+    raw_dir.mkdir()
+    edited_dir.mkdir()
+
+    _make_sample_image(raw_dir / "IMG_1001.jpg", (40, 44, 52), (195, 155, 130))
+    _make_sample_image(edited_dir / "IMG_1001_edit.jpg", (48, 50, 56), (210, 165, 135))
+    _make_sample_image(raw_dir / "IMG_1002.jpg", (34, 48, 44), (188, 150, 128))
+    _make_sample_image(edited_dir / "IMG_1002_edit.jpg", (42, 54, 50), (205, 160, 132))
+
+    store = DatasetStore(base_dir=ws / "datasets")
+    ds = match_folders(raw_dir=raw_dir, edited_dir=edited_dir, dataset_name="step4_ui_ds", profile="core13")
+    store.save(ds)
+    store.bulk_confirm("step4_ui_ds", min_confidence=0.45)
+
+    app = create_app(workspace_dir=ws, exports_dir=exports, pin="")
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    for _ in range(60):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.08)
+
+    chrome_exe = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    launch_kwargs: dict[str, object] = {"headless": True}
+    if chrome_exe.is_file():
+        launch_kwargs["executable_path"] = str(chrome_exe)
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+
+    try:
+        with pw_mod.sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kwargs)
+            page = browser.new_page(viewport={"width": 1360, "height": 900})
+            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+
+            # Load dataset in Step 1, then open Step 4
+            page.wait_for_function(
+                "Array.from(document.getElementById('savedSelect').options).some(o => o.value === 'step4_ui_ds')",
+                timeout=10000,
+            )
+            page.select_option("#savedSelect", "step4_ui_ds")
+            page.wait_for_function("document.getElementById('dsNameIn').value === 'step4_ui_ds'", timeout=5000)
+
+            page.click("#tabStep4")
+            page.wait_for_function(
+                "document.getElementById('hdDsBadge').textContent.includes('step4_ui_ds')",
+                timeout=5000,
+            )
+            page.wait_for_function(
+                "document.getElementById('hdBackendBadge').textContent.includes('Perceptual:')",
+                timeout=5000,
+            )
+
+            # --- Track 2-A: Policy Train & ONNX Export button ---
+            page.fill("#hdPolicyNameIn", "ui_hd_pol")
+            page.fill("#hdPolicyEpochsIn", "12")
+            page.click("#hdPolicyTrainBtn")
+
+            page.wait_for_function(
+                "document.getElementById('hdPolicyJobBadge').textContent.includes('completed')",
+                timeout=30000,
+            )
+            page.wait_for_function(
+                "document.getElementById('hdPolicyMetricsBox').textContent.includes('ONNX')",
+                timeout=10000,
+            )
+
+            # --- Track 2-A: A/B Sample + Vote + HD DPO Tune ---
+            page.click("#hdAbSampleBtn")
+            page.wait_for_selector("#hdVoteBBtn", timeout=15000)
+            page.wait_for_function(
+                "document.querySelectorAll('#hdAbStageBox img').length === 2 && "
+                "Array.from(document.querySelectorAll('#hdAbStageBox img')).every(im => im.complete && im.naturalWidth > 0)",
+                timeout=15000,
+            )
+            page.click("#hdVoteBBtn")
+            page.wait_for_function(
+                "document.getElementById('hdFbBadge').textContent.includes('피드백 1건')",
+                timeout=10000,
+            )
+
+            page.click("#hdDpoTuneBtn")
+            page.wait_for_function(
+                "document.getElementById('hdDpoResultBox').textContent.includes('HD DPO #1 완료')",
+                timeout=20000,
+            )
+
+            # --- Track 2-B: GT Pool + 3-Split Preview + Pixel Fine-Tune + Exports ---
+            page.click("#subTabHd2B")
+            page.wait_for_function(
+                "document.getElementById('hdGtPoolBadge').textContent.includes('GT 선별')",
+                timeout=10000,
+            )
+
+            page.select_option("#hdPixelArchIn", "span_lite_2x")
+            page.select_option("#hdPixelPresetIn", "light")
+            page.fill("#hdPixelNameIn", "ui_hd_span2x")
+            page.fill("#hdPixelStepsIn", "2")
+            page.fill("#hdPixelPatchIn", "64")
+
+            page.click("#hdPixelPreviewBtn")
+            page.wait_for_function(
+                "document.querySelectorAll('#hdPixelPreviewBox img').length === 3",
+                timeout=20000,
+            )
+
+            page.click("#hdPixelTrainBtn")
+            page.wait_for_function(
+                "document.getElementById('hdPixelJobBadge').textContent.includes('completed')",
+                timeout=60000,
+            )
+            page.wait_for_function(
+                "document.getElementById('hdVerifyCard').textContent.includes('G4 Hann')",
+                timeout=15000,
+            )
+
+            page.click("#hdRefreshExportsBtn")
+            page.wait_for_function(
+                "document.getElementById('hdExportsListBox').textContent.includes('ui_hd_pol') && "
+                "document.getElementById('hdExportsListBox').textContent.includes('ui_hd_span2x')",
+                timeout=10000,
+            )
+
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+    real_console_errors = [e for e in console_errors if "favicon" not in e.lower() and "404" not in e]
+    assert real_console_errors == [], f"Console errors: {real_console_errors}"
+    assert page_errors == [], f"Page errors: {page_errors}"

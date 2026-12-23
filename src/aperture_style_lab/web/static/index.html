@@ -1131,7 +1131,13 @@
   }
 
   async function apiJson(url, opts = {}) {
-    const res = await fetch(url, opts);
+    const fetchOpts = { ...opts };
+    if (typeof fetchOpts.body === 'string') {
+      const hdrs = new Headers(fetchOpts.headers || {});
+      if (!hdrs.has('Content-Type')) hdrs.set('Content-Type', 'application/json');
+      fetchOpts.headers = hdrs;
+    }
+    const res = await fetch(url, fetchOpts);
     let data = null;
     try { data = await res.json(); } catch (_) {}
     if (!res.ok) {
@@ -2213,7 +2219,7 @@
       $('hdDsBadge').textContent = `${state.dataset.name} · ${$('hdPolicyProfileIn').value}`;
     }
     try {
-      const info = await api('/api/system/info');
+      const info = await apiJson('/api/system/info');
       const pb = info.hd_perceptual_backend || {};
       $('hdBackendBadge').textContent = `Perceptual: ${pb.active || 'builtin_freq_ssim'}`;
     } catch (_) {}
@@ -2253,7 +2259,7 @@
     const pol = encodeURIComponent($('hdPolicyNameIn').value.trim() || 'my_hd_policy');
     const prof = encodeURIComponent($('hdPolicyProfileIn').value);
     try {
-      const data = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/status?policy_name=${pol}&profile=${prof}`);
+      const data = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/status?policy_name=${pol}&profile=${prof}`);
       const job = data.job;
       if (job) {
         $('hdPolicyJobBadge').textContent = `${job.status} (${job.current}/${job.total})`;
@@ -2275,8 +2281,9 @@
     const btn = $('hdPolicyTrainBtn');
     btn.disabled = true;
     try {
-      await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/train`, {
+      await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/train`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           policy_name: $('hdPolicyNameIn').value.trim() || 'my_hd_policy',
           profile: $('hdPolicyProfileIn').value,
@@ -2300,7 +2307,7 @@
     const pol = encodeURIComponent($('hdPolicyNameIn').value.trim() || 'my_hd_policy');
     const prof = encodeURIComponent($('hdPolicyProfileIn').value);
     try {
-      const s = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/feedback?policy_name=${pol}&profile=${prof}`);
+      const s = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/feedback?policy_name=${pol}&profile=${prof}`);
       $('hdFbBadge').textContent = `피드백 ${s.total ?? 0}건 (A ${s.a_wins ?? 0} / B ${s.b_wins ?? 0})`;
     } catch (_) {}
   }
@@ -2320,8 +2327,9 @@
     const box = $('hdAbStageBox');
     box.innerHTML = '<p style="color:var(--muted);">HD A/B 후보 생성 중…</p>';
     try {
-      const sample = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/ab/sample`, {
+      const sample = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/ab/sample`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           policy_name: $('hdPolicyNameIn').value.trim() || 'my_hd_policy',
           profile: $('hdPolicyProfileIn').value,
@@ -2372,8 +2380,9 @@
     if (!currentHdAbSample || !state.dataset) return;
     const s = currentHdAbSample;
     try {
-      const res = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/feedback`, {
+      const res = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/feedback`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           policy_name: s.policy_name,
           profile: s.profile,
@@ -2402,8 +2411,9 @@
     btn.disabled = true;
     btn.textContent = 'DPO 튜닝 중…';
     try {
-      const res = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/tune-dpo`, {
+      const res = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/policy/tune-dpo`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           policy_name: $('hdPolicyNameIn').value.trim() || 'my_hd_policy',
           profile: $('hdPolicyProfileIn').value,
@@ -2431,7 +2441,7 @@
   async function refreshHdGtPool() {
     if (!state.dataset) return;
     try {
-      const p = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/gt-pool`);
+      const p = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/gt-pool`);
       $('hdGtPoolBadge').textContent = `GT 선별 ${p.accepted_count}/${p.total_scanned}장${p.fallback_used ? ' (폴백)' : ''}`;
     } catch (_) {}
   }
@@ -2441,8 +2451,9 @@
     const box = $('hdPixelPreviewBox');
     box.innerHTML = '<p style="color:var(--muted);">3분할 미리보기 생성 중…</p>';
     try {
-      const res = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/preview`, {
+      const res = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/preview`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           arch: $('hdPixelArchIn').value,
           preset: $('hdPixelPresetIn').value,
@@ -2496,7 +2507,7 @@
     if (!state.dataset) return;
     const name = encodeURIComponent($('hdPixelNameIn').value.trim() || 'my_hd_nafnet');
     try {
-      const data = await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/status?hd_model_name=${name}`);
+      const data = await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/status?hd_model_name=${name}`);
       const job = data.job;
       if (job) {
         $('hdPixelJobBadge').textContent = `${job.status} (${job.current}/${job.total})`;
@@ -2518,8 +2529,9 @@
     const btn = $('hdPixelTrainBtn');
     btn.disabled = true;
     try {
-      await api(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/train`, {
+      await apiJson(`/api/datasets/${encodeURIComponent(state.dataset.name)}/hd/pixel/train`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           hd_model_name: $('hdPixelNameIn').value.trim() || 'my_hd_nafnet',
           arch: $('hdPixelArchIn').value,
@@ -2542,7 +2554,7 @@
 
   async function refreshHdExports() {
     try {
-      const data = await api('/api/hd/exports');
+      const data = await apiJson('/api/hd/exports');
       const pols = data.policies || [];
       const pix = data.pixel_models || [];
       const lines = [];
